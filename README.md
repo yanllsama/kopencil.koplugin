@@ -4,16 +4,16 @@
   <p><em>Ink that follows your EPUB text — fast, minimal stylus annotation &amp; drawing for KOReader.</em></p>
   <p>
     <a href="https://github.com/yanllsama/kopencil.koplugin/releases/latest">
-      <img src="https://img.shields.io/github/v/release/yanllsama/kopencil.koplugin?style=flat-square&label=Release&labelColor=18191B&color=BE123C" alt="Release">
+      <img src="https://flat.badgen.net/github/release/yanllsama/kopencil.koplugin?label=Release&color=BE123C&labelColor=18191B&icon=github" alt="Release">
     </a>
     <a href="https://github.com/yanllsama/kopencil.koplugin/releases">
-      <img src="https://img.shields.io/github/downloads/yanllsama/kopencil.koplugin/total?style=flat-square&label=Downloads&labelColor=18191B&color=BE123C" alt="Downloads">
+      <img src="https://flat.badgen.net/github/assets-dl/yanllsama/kopencil.koplugin?label=Downloads&color=BE123C&labelColor=18191B" alt="Downloads">
     </a>
-    <a href="https://github.com/yanllsama/kopencil.koplugin/releases/latest">
-      <img src="https://img.shields.io/github/release-date/yanllsama/kopencil.koplugin?style=flat-square&label=Updated&labelColor=18191B&color=BE123C" alt="Updated">
+    <a href="https://github.com/yanllsama/kopencil.koplugin/commits/main">
+      <img src="https://flat.badgen.net/github/last-commit/yanllsama/kopencil.koplugin?label=Updated&color=BE123C&labelColor=18191B" alt="Updated">
     </a>
     <a href="LICENSE">
-      <img src="https://img.shields.io/badge/License-MIT-BE123C?style=flat-square&labelColor=18191B" alt="MIT License">
+      <img src="https://flat.badgen.net/github/license/yanllsama/kopencil.koplugin?label=License&color=BE123C&labelColor=18191B" alt="MIT License">
     </a>
   </p>
   <p>
