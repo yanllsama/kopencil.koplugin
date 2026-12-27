@@ -1051,10 +1051,15 @@ function SettingsUI.show(plugin, tr, initial_tab)
             dimen = Geom:new{ w = sw, h = sh },
             [1] = new_card,
         }
-        -- Zero-flash tab switch (Ink-Away style): union old+new dimen so zero ghosting can remain
+        -- Zero-flash tab switch: refresh only dialog when card bounds match (no book repaint)
         local new_dimen = self._card.dimen or self.dimen
-        local dirty_region = (old_dimen and new_dimen) and old_dimen:combine(new_dimen) or new_dimen
-        UIManager:setDirty("all", function() return "ui", dirty_region end)
+        if old_dimen and new_dimen and old_dimen.x == new_dimen.x and old_dimen.y == new_dimen.y
+                and old_dimen.w == new_dimen.w and old_dimen.h == new_dimen.h then
+            UIManager:setDirty(self, function() return "ui", new_dimen end)
+        else
+            local dirty_region = (old_dimen and new_dimen) and old_dimen:combine(new_dimen) or new_dimen
+            UIManager:setDirty("all", function() return "ui", dirty_region end)
+        end
     end
     function dialog:onShow()
         UIManager:setDirty(self, function() return "flashui", self._card.dimen or self.dimen end)

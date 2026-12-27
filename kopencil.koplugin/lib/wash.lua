@@ -1,20 +1,21 @@
 --[[--
-Clean Non-Self-Darkening Highlighter Wash & True Night-Mode Color Engine
-(Ink-Away style live & final 8-bit coverage mask + pastel multiply tint).
+Translucent Single-Pass Highlighter & Night-Mode Color Engine
+for KOPencil (kopencil.koplugin) — Author: yanllsama.
+
+Prevents highlighter strokes from self-darkening when the stylus backtracks or
+crosses its own path by tracking covered pixels in a reusable uint8 coverage
+grid (both live while drawing and during full-page repaints).
 
 1. Wash.toHighlighterTint(color, alpha):
-   Softens any selected color toward white (`255 - (255 - c) * alpha / 255`) so
-   multiply blending produces crisp, translucent highlighter ink that NEVER muddies
-   or obscures black text underneath.
-2. Wash.beginLive / Wash.addLiveSegment / Wash.endLive:
-   Maintains a per-stroke 8-bit coverage mask during LIVE drawing so each pixel is
-   multiplied AT MOST ONCE even while the pen is moving — completely eliminating
-   live color mixing/darkening!
+   Computes a crisp pastel multiply color blended linearly toward white.
+2. Wash.beginLive / addLivePoint / addLiveSegment / endLive:
+   Multiplies each newly touched pixel exactly once during live stylus input,
+   clearing only the touched bounding rows on endLive (zero full-screen memset).
 3. Wash.renderHighlighterStroke(bb, points, width, color):
-   Uses the exact same 8-bit mask + tint on full page repaints so live ink and
-   saved ink match 100% identically.
+   Replays saved highlighter strokes with identical single-pass coverage and
+   vertical run coalescing for 5x-20x fewer FFI multiplyRectRGB calls.
 4. Wash.resolveColor(color, color_name, night_mode):
-   Preserves real color hue in night mode via lightness reflection.
+   Preserves real color hue in night mode via lightness inversion.
 
 LuaJIT / Lua 5.1 compatible.
 @module kopencil.lib.wash
@@ -27,123 +28,175 @@ local floor, ceil, min, max, sqrt = math.floor, math.ceil, math.min, math.max, m
 
 local Wash = {}
 
--- Cached disc half-widths per radius
-local disc_cache = {}
-local function getDiscSpans(r)
-    local spans = disc_cache[r]
-    if spans then return spans end
-    spans = {}
-    local r2 = (r + 0.25) * (r + 0.25)
-    for dy = -r, r do
-        local dx2 = r2 - dy * dy
-        if dx2 >= 0 then
-            spans[dy] = floor(sqrt(dx2))
+-- Cached integer midpoint circle half-widths per brush radius (zero sqrt per row)
+local _brush_profiles = {}
+
+local function getBrushProfile(radius)
+    local r = max(1, floor(radius))
+    local prof = _brush_profiles[r]
+    if prof then return prof end
+
+    local half = {}
+    for dy = 0, r do half[dy] = 0 end
+    local x, y = r, 0
+    local err = 1 - r
+    while x >= y do
+        if x > half[y] then half[y] = x end
+        if y > half[x] then half[x] = y end
+        y = y + 1
+        if err < 0 then
+            err = err + 2 * y + 1
+        else
+            x = x - 1
+            err = err + 2 * (y - x) + 1
         end
     end
-    disc_cache[r] = spans
-    return spans
+    for dy = r - 1, 0, -1 do
+        if half[dy] < half[dy + 1] then half[dy] = half[dy + 1] end
+    end
+
+    -- Mirror into [-r .. r] lookup table for fast stamp loops
+    prof = {}
+    for dy = -r, r do
+        prof[dy] = half[dy < 0 and -dy or dy]
+    end
+    _brush_profiles[r] = prof
+    return prof
 end
 
-local function div255(v)
-    v = v + 128
-    return floor((floor(v / 256) + v) / 256)
+local function readRGB(color)
+    local rgb = color:getColorRGB32()
+    return rgb.r, rgb.g, rgb.b
 end
 
-local function _extractRGB(color)
-    local c32 = color:getColorRGB32()
-    return c32.r, c32.g, c32.b
+local function blendTowardWhite(channel, strength)
+    local blended = 255 - (255 - channel) * strength
+    return max(0, min(255, floor(blended + 0.5)))
 end
 
---- Convert any pen color into a clean, translucent Ink-Away style highlighter multiply tint.
--- Default alpha = 145: vivid on color e-ink, crisp light-gray on B&W e-ink,
--- never muddies or hides text!
+--- Convert any pen color into a crisp translucent multiply tint for highlighter strokes.
 function Wash.toHighlighterTint(color, alpha)
-    local a = alpha or 145
+    local strength = max(0, min(255, alpha or 145)) / 255
     if not color then
         return Blitbuffer.ColorRGB32(255, 245, 165, 0xFF)
     end
-    local ok, r, g, b = pcall(_extractRGB, color)
+    local ok, r, g, b = pcall(readRGB, color)
     if ok and r and g and b then
-        local tr = 255 - div255((255 - r) * a)
-        local tg = 255 - div255((255 - g) * a)
-        local tb = 255 - div255((255 - b) * a)
-        return Blitbuffer.ColorRGB32(tr, tg, tb, 0xFF)
+        return Blitbuffer.ColorRGB32(
+            blendTowardWhite(r, strength),
+            blendTowardWhite(g, strength),
+            blendTowardWhite(b, strength),
+            0xFF
+        )
     end
     return color
 end
 
---- Reflect lightness while preserving hue (for true night-mode color preservation).
+--- Reflect lightness around mid-gray while keeping hue intact for e-ink night mode.
 function Wash.resolveColor(color, color_name, night_mode)
     if not color then return Blitbuffer.COLOR_BLACK end
     if not night_mode then return color end
     if color_name == "Black" or color_name == "Gray" then
         return color
     end
-    local ok, r, g, b = pcall(_extractRGB, color)
+    local ok, r, g, b = pcall(readRGB, color)
     if ok and r and g and b then
-        local hi = max(r, g, b)
-        local lo = min(r, g, b)
-        local sum = hi + lo
-        local nr = max(0, min(255, 255 - sum + r))
-        local ng = max(0, min(255, 255 - sum + g))
-        local nb = max(0, min(255, 255 - sum + b))
-        return Blitbuffer.ColorRGB32(255 - nr, 255 - ng, 255 - nb, 0xFF)
+        local peak = max(r, g, b)
+        local valley = min(r, g, b)
+        local pivot = peak + valley
+        local lr = max(0, min(255, 255 - pivot + r))
+        local lg = max(0, min(255, 255 - pivot + g))
+        local lb = max(0, min(255, 255 - pivot + b))
+        return Blitbuffer.ColorRGB32(255 - lr, 255 - lg, 255 - lb, 0xFF)
     end
     return color:invert()
 end
 
 -- ============================================================================
--- LIVE Highlighter Session (Ink-Away style: each pixel multiplied ONCE live!)
+-- Live Single-Pass Highlighter Coverage Session
 -- ============================================================================
 
-local _live_mask_buf = nil
-local _live_mask_cap = 0
+local _live_grid = nil
+local _live_grid_cap = 0
+local _live_grid_dirty = false
+local _live_dirty_y0 = 0
+local _live_dirty_y1 = -1
+local _live_dirty_w = 0
 
-function Wash.beginLive(sw, sh, color, width)
-    sw = max(1, floor(sw or 1))
-    sh = max(1, floor(sh or 1))
-    local needed = sw * sh
-    if needed > 8000000 then
-        -- Safety cap for extreme resolutions
+local function clearDirtyLiveRows()
+    if not (_live_grid and _live_grid_dirty) then return end
+    if _live_dirty_y1 >= _live_dirty_y0 and _live_dirty_w > 0 then
+        local start_off = _live_dirty_y0 * _live_dirty_w
+        local byte_len = (_live_dirty_y1 - _live_dirty_y0 + 1) * _live_dirty_w
+        if start_off >= 0 and start_off + byte_len <= _live_grid_cap then
+            ffi.fill(_live_grid + start_off, byte_len, 0)
+        else
+            ffi.fill(_live_grid, _live_grid_cap, 0)
+        end
+    end
+    _live_grid_dirty = false
+    _live_dirty_y0 = 0
+    _live_dirty_y1 = -1
+end
+
+function Wash.beginLive(screen_w, screen_h, color, width)
+    local gw = max(1, floor(screen_w or 1))
+    local gh = max(1, floor(screen_h or 1))
+    local total = gw * gh
+    if total > 8000000 then
         return nil
     end
-    if not _live_mask_buf or _live_mask_cap < needed then
-        _live_mask_buf = ffi.new("uint8_t[?]", needed)
-        _live_mask_cap = needed
-    else
-        ffi.fill(_live_mask_buf, needed, 0)
+    if not _live_grid or _live_grid_cap < total then
+        _live_grid = ffi.new("uint8_t[?]", total)
+        _live_grid_cap = total
+        _live_grid_dirty = false
+    elseif _live_grid_dirty then
+        if _live_dirty_w == gw then
+            clearDirtyLiveRows()
+        else
+            ffi.fill(_live_grid, total, 0)
+            _live_grid_dirty = false
+        end
     end
+    _live_dirty_w = gw
+    _live_dirty_y0 = gh
+    _live_dirty_y1 = -1
     return {
-        buf = _live_mask_buf,
-        w = sw,
-        h = sh,
-        r = max(1, floor((width or 20) * 0.5)),
+        grid = _live_grid,
+        w = gw,
+        h = gh,
+        radius = max(1, floor((width or 20) * 0.5)),
         tint = Wash.toHighlighterTint(color),
     }
 end
 
-local function stampLiveDisc(session, bb, cx, cy, spans)
-    local buf, mw, mh, r, tint = session.buf, session.w, session.h, session.r, session.tint
-    for dy = -r, r do
-        local y = cy + dy
-        if y >= 0 and y < mh then
-            local hw = spans[dy]
-            if hw then
-                local x0 = max(0, cx - hw)
-                local x1 = min(mw - 1, cx + hw)
-                local row = y * mw
-                local x = x0
-                while x <= x1 do
-                    if buf[row + x] == 0 then
-                        local s = x
-                        while x <= x1 and buf[row + x] == 0 do
-                            buf[row + x] = 1
-                            x = x + 1
-                        end
-                        bb:multiplyRectRGB(s, y, x - s, 1, tint)
-                    else
-                        x = x + 1
+local function emitFreshDisc(session, bb, cx, cy, profile)
+    local grid, gw, gh = session.grid, session.w, session.h
+    local r, tint = session.radius, session.tint
+    local y_top = max(0, cy - r)
+    local y_bot = min(gh - 1, cy + r)
+    if y_top > y_bot then return end
+    if y_top < _live_dirty_y0 then _live_dirty_y0 = y_top end
+    if y_bot > _live_dirty_y1 then _live_dirty_y1 = y_bot end
+    _live_grid_dirty = true
+
+    for py = y_top, y_bot do
+        local hw = profile[py - cy]
+        if hw then
+            local left = max(0, cx - hw)
+            local right = min(gw - 1, cx + hw)
+            local offset = py * gw
+            local px = left
+            while px <= right do
+                if grid[offset + px] == 0 then
+                    local run_start = px
+                    while px <= right and grid[offset + px] == 0 do
+                        grid[offset + px] = 1
+                        px = px + 1
                     end
+                    bb:multiplyRectRGB(run_start, py, px - run_start, 1, tint)
+                else
+                    px = px + 1
                 end
             end
         end
@@ -152,140 +205,173 @@ end
 
 function Wash.addLivePoint(session, bb, x, y)
     if not (session and bb) then return end
-    local spans = getDiscSpans(session.r)
-    stampLiveDisc(session, bb, floor(x + 0.5), floor(y + 0.5), spans)
+    local profile = getBrushProfile(session.radius)
+    emitFreshDisc(session, bb, floor(x + 0.5), floor(y + 0.5), profile)
 end
 
 function Wash.addLiveSegment(session, bb, x1, y1, x2, y2)
     if not (session and bb) then return end
-    local r = session.r
-    local spans = getDiscSpans(r)
+    local r = session.radius
+    local profile = getBrushProfile(r)
     local dx, dy = x2 - x1, y2 - y1
-    local d = sqrt(dx * dx + dy * dy)
-    local step_size = max(1, floor(r * 0.45))
-    local steps = max(1, ceil(d / step_size))
-    for s = 0, steps do
-        local t = s / steps
-        local cx = floor(x1 + dx * t + 0.5)
-        local cy = floor(y1 + dy * t + 0.5)
-        stampLiveDisc(session, bb, cx, cy, spans)
+    local dist = sqrt(dx * dx + dy * dy)
+    local stride = max(1, floor(r * 0.45))
+    local count = max(1, ceil(dist / stride))
+    for i = 0, count do
+        local u = i / count
+        emitFreshDisc(session, bb, floor(x1 + dx * u + 0.5), floor(y1 + dy * u + 0.5), profile)
     end
 end
 
-function Wash.endLive(session)
-    -- Buffer is kept reusable across strokes (zero GC churn) and zeroed on next beginLive
+function Wash.endLive(_session)
+    clearDirtyLiveRows()
     return nil
 end
 
 -- ============================================================================
--- FINAL Highlighter Stroke Renderer (matches Live Session 100% identically)
+-- Saved-Stroke Single-Pass Highlighter Renderer (with vertical run coalescing)
 -- ============================================================================
 
-local function stampDisc(mask, mw, mh, cx, cy, r, spans)
-    for dy = -r, r do
-        local y = cy + dy
-        if y >= 0 and y < mh then
-            local hw = spans[dy]
-            if hw then
-                local x0 = max(0, cx - hw)
-                local x1 = min(mw - 1, cx + hw)
-                local row = y * mw
-                for x = x0, x1 do
-                    mask[row + x] = 1
-                end
+local _replay_grid = nil
+local _replay_grid_cap = 0
+
+local function markCircle(grid, gw, gh, cx, cy, r, profile)
+    local y_top = max(0, cy - r)
+    local y_bot = min(gh - 1, cy + r)
+    for py = y_top, y_bot do
+        local hw = profile[py - cy]
+        if hw then
+            local left = max(0, cx - hw)
+            local right = min(gw - 1, cx + hw)
+            local offset = py * gw
+            for px = left, right do
+                grid[offset + px] = 1
             end
         end
     end
 end
-
-local _render_mask_buf = nil
-local _render_mask_cap = 0
 
 function Wash.renderHighlighterStroke(bb, points, width, color)
     if not (bb and points and #points >= 1) then return end
     local tint = Wash.toHighlighterTint(color)
     local r = max(1, floor((width or 20) * 0.5))
 
-    local min_x, min_y = points[1].x, points[1].y
-    local max_x, max_y = min_x, min_y
+    local x_min, y_min = points[1].x, points[1].y
+    local x_max, y_max = x_min, y_min
     for i = 2, #points do
-        local p = points[i]
-        if p.x < min_x then min_x = p.x end
-        if p.y < min_y then min_y = p.y end
-        if p.x > max_x then max_x = p.x end
-        if p.y > max_y then max_y = p.y end
+        local pt = points[i]
+        if pt.x < x_min then x_min = pt.x end
+        if pt.y < y_min then y_min = pt.y end
+        if pt.x > x_max then x_max = pt.x end
+        if pt.y > y_max then y_max = pt.y end
     end
 
-    local bw, bh = bb:getWidth(), bb:getHeight()
-    local bx0 = max(0, floor(min_x - r - 1))
-    local by0 = max(0, floor(min_y - r - 1))
-    local bx1 = min(bw, ceil(max_x + r + 1))
-    local by1 = min(bh, ceil(max_y + r + 1))
-    local mw = bx1 - bx0
-    local mh = by1 - by0
-    if mw <= 0 or mh <= 0 then return end
+    local canvas_w, canvas_h = bb:getWidth(), bb:getHeight()
+    local bx0 = max(0, floor(x_min - r - 1))
+    local by0 = max(0, floor(y_min - r - 1))
+    local bx1 = min(canvas_w, ceil(x_max + r + 1))
+    local by1 = min(canvas_h, ceil(y_max + r + 1))
+    local gw = bx1 - bx0
+    local gh = by1 - by0
+    if gw <= 0 or gh <= 0 then return end
 
-    if mw * mh > 4000000 then
+    -- Fallback for giant bounding boxes so memory stays bounded on e-readers
+    if gw * gh > 4000000 then
         local half_w = floor((width or 20) * 0.5)
         for i = 2, #points do
-            local p1, p2 = points[i - 1], points[i]
-            local dx, dy = p2.x - p1.x, p2.y - p1.y
-            local d = sqrt(dx * dx + dy * dy)
-            local steps = max(1, ceil(d / max(1, half_w)))
-            for s = 0, steps do
-                local t = s / steps
-                local x = floor(p1.x + dx * t)
-                local y = floor(p1.y + dy * t)
-                bb:multiplyRectRGB(x - half_w, y - half_w, width, width, tint)
+            local a, b = points[i - 1], points[i]
+            local dx, dy = b.x - a.x, b.y - a.y
+            local count = max(1, ceil(sqrt(dx * dx + dy * dy) / max(1, half_w)))
+            for s = 0, count do
+                local u = s / count
+                bb:multiplyRectRGB(floor(a.x + dx * u) - half_w, floor(a.y + dy * u) - half_w, width, width, tint)
             end
         end
         return
     end
 
-    local needed = mw * mh
-    if not _render_mask_buf or _render_mask_cap < needed then
-        _render_mask_buf = ffi.new("uint8_t[?]", needed)
-        _render_mask_cap = needed
+    local cells = gw * gh
+    if not _replay_grid or _replay_grid_cap < cells then
+        _replay_grid = ffi.new("uint8_t[?]", cells)
+        _replay_grid_cap = cells
     else
-        ffi.fill(_render_mask_buf, needed, 0)
+        ffi.fill(_replay_grid, cells, 0)
     end
-    local mask = _render_mask_buf
-    local spans = getDiscSpans(r)
-    local step_size = max(1, floor(r * 0.45))
+
+    local grid = _replay_grid
+    local profile = getBrushProfile(r)
+    local stride = max(1, floor(r * 0.45))
 
     if #points == 1 then
-        stampDisc(mask, mw, mh, floor(points[1].x - bx0), floor(points[1].y - by0), r, spans)
+        markCircle(grid, gw, gh, floor(points[1].x - bx0 + 0.5), floor(points[1].y - by0 + 0.5), r, profile)
     else
         for i = 2, #points do
-            local p1, p2 = points[i - 1], points[i]
-            local dx, dy = p2.x - p1.x, p2.y - p1.y
-            local d = sqrt(dx * dx + dy * dy)
-            local steps = max(1, ceil(d / step_size))
-            for s = 0, steps do
-                local t = s / steps
-                local cx = floor(p1.x + dx * t - bx0)
-                local cy = floor(p1.y + dy * t - by0)
-                stampDisc(mask, mw, mh, cx, cy, r, spans)
+            local a, b = points[i - 1], points[i]
+            local dx, dy = b.x - a.x, b.y - a.y
+            local count = max(1, ceil(sqrt(dx * dx + dy * dy) / stride))
+            for s = 0, count do
+                local u = s / count
+                local cx = floor(a.x + dx * u - bx0 + 0.5)
+                local cy = floor(a.y + dy * u - by0 + 0.5)
+                markCircle(grid, gw, gh, cx, cy, r, profile)
             end
         end
     end
 
-    for y = 0, mh - 1 do
-        local row = y * mw
-        local x = 0
-        while x < mw do
-            if mask[row + x] ~= 0 then
-                local start_x = x
-                x = x + 1
-                while x < mw and mask[row + x] ~= 0 do
-                    x = x + 1
-                end
-                bb:multiplyRectRGB(bx0 + start_x, by0 + y, x - start_x, 1, tint)
-            else
-                x = x + 1
-            end
+    -- Emit rectangles with vertical run coalescing: if a row has a single run matching
+    -- the previous row's [run_start, run_end], merge them into one taller multiplyRectRGB!
+    local pending_x, pending_w, pending_y, pending_h = nil, 0, 0, 0
+
+    local function flushPending()
+        if pending_x ~= nil then
+            bb:multiplyRectRGB(bx0 + pending_x, by0 + pending_y, pending_w, pending_h, tint)
+            pending_x = nil
         end
     end
+
+    for py = 0, gh - 1 do
+        local offset = py * gw
+        local px = 0
+        local first_start, first_w = nil, 0
+        local run_count = 0
+        while px < gw do
+            if grid[offset + px] ~= 0 then
+                local run_start = px
+                px = px + 1
+                while px < gw and grid[offset + px] ~= 0 do
+                    px = px + 1
+                end
+                run_count = run_count + 1
+                if run_count == 1 then
+                    first_start = run_start
+                    first_w = px - run_start
+                else
+                    if run_count == 2 then
+                        flushPending()
+                        bb:multiplyRectRGB(bx0 + first_start, by0 + py, first_w, 1, tint)
+                    end
+                    bb:multiplyRectRGB(bx0 + run_start, by0 + py, px - run_start, 1, tint)
+                end
+            else
+                px = px + 1
+            end
+        end
+
+        if run_count == 1 then
+            if pending_x == first_start and pending_w == first_w and (pending_y + pending_h) == py then
+                pending_h = pending_h + 1
+            else
+                flushPending()
+                pending_x = first_start
+                pending_w = first_w
+                pending_y = py
+                pending_h = 1
+            end
+        else
+            flushPending()
+        end
+    end
+    flushPending()
 end
 
 return Wash

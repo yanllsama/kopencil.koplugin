@@ -238,16 +238,35 @@ local function mergeLineBoxes(boxes, sw)
     return merged
 end
 
+-- Active per-capture query cache (nil outside ReflowAnchor.capture).
+-- Eliminates thousands of redundant C++ getWordFromPosition / getScreenBoxesFromPositions
+-- calls when a stroke is drawn in blank space (e.g. end of a chapter).
+local _cap_word_cache = nil
+local _cap_box_cache = nil
+local captureRollingAnchor
+
 -- Query the visible screen box(es) of an XPointer range on the current screen.
 -- Automatically merges same-line inline fragments so every line yields one clean box.
 local function getBoxForXPointers(doc, xp0, xp1, seg)
     if not (doc and xp0 and xp1 and doc.getScreenBoxesFromPositions) then
         return nil
     end
+    local cache_key = nil
+    if _cap_box_cache then
+        cache_key = tostring(xp0) .. "|" .. tostring(xp1)
+        local cached = _cap_box_cache[cache_key]
+        if cached ~= nil then
+            if cached == false then return nil end
+            local idx = seg or 1
+            if idx > #cached then idx = #cached end
+            return cached[idx], cached
+        end
+    end
     local ok, boxes = pcall(doc.getScreenBoxesFromPositions, doc, xp0, xp1, true)
     if not ok or type(boxes) ~= "table" or #boxes == 0 then
         ok, boxes = pcall(doc.getScreenBoxesFromPositions, doc, xp0, xp1, false)
         if not ok or type(boxes) ~= "table" or #boxes == 0 then
+            if _cap_box_cache then _cap_box_cache[cache_key] = false end
             return nil
         end
     end
@@ -260,9 +279,11 @@ local function getBoxForXPointers(doc, xp0, xp1, seg)
         end
     end
     if #visible == 0 then
+        if _cap_box_cache then _cap_box_cache[cache_key] = false end
         return nil
     end
     local merged = mergeLineBoxes(visible, sw)
+    if _cap_box_cache then _cap_box_cache[cache_key] = merged end
     local idx = seg or 1
     if idx > #merged then idx = #merged end
     return merged[idx], merged
@@ -320,16 +341,31 @@ end
 -- Query a word at screen coordinates (x, y) using CREngine's getWordFromPosition.
 -- Uses `getBoxForXPointers` (with same-line merging) as the authoritative box so
 -- capture & resolve coordinates match 1-to-1 with zero offset drift!
-local function queryWordAt(doc, x, y, max_dist)
-    if not (doc and doc.getWordFromPosition) then return nil end
+local function queryWordAtRaw(doc, x, y)
+    if not (doc and doc.getWordFromPosition) then return nil, math.huge end
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     local qx = max(0, min(sw - 1, floor(x + 0.5)))
     local qy = max(0, min(sh - 1, floor(y + 0.5)))
+    local qkey = nil
+    if _cap_word_cache then
+        qkey = qx * 65536 + qy
+        local cached = _cap_word_cache[qkey]
+        if cached ~= nil then
+            if cached == false then return nil, math.huge end
+            return cached, distPointToBox(x, y, cached.box)
+        end
+    end
     local ok, w = pcall(doc.getWordFromPosition, doc, { x = qx, y = qy }, true)
-    if not ok or type(w) ~= "table" then return nil end
+    if not ok or type(w) ~= "table" then
+        if _cap_word_cache then _cap_word_cache[qkey] = false end
+        return nil, math.huge
+    end
     local xp0 = w.pos0 or w.xp0
     local xp1 = w.pos1 or w.xp1
-    if not (xp0 and xp1) then return nil end
+    if not (xp0 and xp1) then
+        if _cap_word_cache then _cap_word_cache[qkey] = false end
+        return nil, math.huge
+    end
     local box, boxes = getBoxForXPointers(doc, xp0, xp1, 1)
     if not box and w.sbox then
         local nb = normalizeBox(w.sbox)
@@ -337,10 +373,14 @@ local function queryWordAt(doc, x, y, max_dist)
             box = nb
         end
     end
-    if not box then return nil end
+    if not box then
+        if _cap_word_cache then _cap_word_cache[qkey] = false end
+        return nil, math.huge
+    end
     local seg = 1
+    local best_d = distPointToBox(x, y, box)
     if boxes and #boxes > 1 then
-        local best_d = math.huge
+        best_d = math.huge
         for i, nb in ipairs(boxes) do
             local d = distPointToBox(x, y, nb)
             if d < best_d then
@@ -350,11 +390,41 @@ local function queryWordAt(doc, x, y, max_dist)
             end
         end
     end
-    local limit = max_dist or 24
-    if distPointToBox(x, y, box) > limit then
+    local entry = { xp0 = xp0, xp1 = xp1, seg = seg, box = box }
+    if _cap_word_cache then _cap_word_cache[qkey] = entry end
+    return entry, best_d
+end
+
+local function queryWordAt(doc, x, y, max_dist)
+    local entry, d = queryWordAtRaw(doc, x, y)
+    if not entry then return nil end
+    if d > (max_dist or 24) then
         return nil
     end
-    return { xp0 = xp0, xp1 = xp1, seg = seg, box = box }
+    return entry
+end
+
+-- Fast coarse check: returns true if ANY word lies within `radius` px of the stroke's
+-- bbox (start, center, end, and slightly above center for underlines). Prevents
+-- firing 1,400+ CREngine queries when drawing in blank space at the end of a chapter!
+local function hasTextNearBbox(doc, bbox, p_start, p_end, radius)
+    local r = radius or 64
+    local cx = (bbox.x0 + bbox.x1) * 0.5
+    local cy = (bbox.y0 + bbox.y1) * 0.5
+    local probes = {
+        { cx, cy },
+        { p_start.x, p_start.y },
+        { p_end.x, p_end.y },
+        { cx, cy - 28 },
+        { cx, cy - 48 },
+    }
+    for _, pt in ipairs(probes) do
+        local entry, d = queryWordAtRaw(doc, pt[1], pt[2])
+        if entry and d <= r then
+            return true
+        end
+    end
+    return false
 end
 
 -- Underline-biased word lookup at a sample point (sx, sy) along an open horizontal stroke:
@@ -367,13 +437,19 @@ local function queryWordForSpanSample(doc, sx, sy, stroke_x0, stroke_x1, is_hl)
     -- Real Kobo data: CREngine line boxes touch with 0px gap, so a pen underline drawn 2px
     -- below Line N lands inside the TOP 22% of Line N+1's box. For non-highlighters in that
     -- top band, probe UPWARD first so underlines never lock onto the line below as below=false!
-    local direct = queryWordAt(doc, sx, sy, 2)
-    if direct and direct.box and distPointToBox(sx, sy, direct.box) <= 1.5
+    local direct_raw, direct_d = queryWordAtRaw(doc, sx, sy)
+    local direct = (direct_raw and direct_d <= 2) and direct_raw or nil
+    if direct and direct.box and direct_d <= 1.5
             and horizOverlap(stroke_x0, stroke_x1, direct.box) > 0 then
         local in_top_edge = (not is_hl) and ((sy - direct.box.y) < direct.box.h * 0.22)
         if not in_top_edge then
             return direct
         end
+    end
+    -- Early exit: if CREngine's nearest word to (sx, sy) is far away (> 90px), the whole
+    -- +/-44px vertical probe band is empty whitespace — skip redundant C++ calls!
+    if direct_raw and direct_d > 90 then
+        return nil
     end
 
     -- Step 2: Upward probes first (human underlines sit BELOW text!)
@@ -439,8 +515,8 @@ local function discoverSpanWords(doc, pts, bbox, is_hl)
         end
     end
 
-    -- Also interpolate along chord if stroke had very few points (e.g. straightened 2-point line)
-    if #found == 0 or n <= 4 then
+    -- Also interpolate along chord ONLY if stroke had very few points (e.g. straightened 2-point line)
+    if n <= 4 then
         local p1, p2 = pts[1], pts[n]
         for si = 0, sample_count - 1 do
             local t = 0.02 + 0.96 * (si / max(1, sample_count - 1))
@@ -657,7 +733,22 @@ local function findWordNear(doc, x, y, allow_horizontal_scan)
                 end
             end
         end
-        return best
+        if best then return best end
+        -- Vertical fallback scan for notes written in bottom/top page whitespace
+        local sh = Screen:getHeight()
+        local v_offsets = { -48, 48, -96, 96, -150, 150, -210, 210 }
+        for _, dy in ipairs(v_offsets) do
+            local py = y + dy
+            if py >= 16 and py <= sh - 16 then
+                for _, px in ipairs({ x, sw * 0.25, sw * 0.5, sw * 0.75 }) do
+                    local c = queryWordAt(doc, px, py, 28)
+                    if c and c.box then
+                        return c
+                    end
+                end
+            end
+        end
+        return nil
     end
 
     return nil
@@ -701,6 +792,18 @@ function ReflowAnchor.capture(ui, stroke, prev_stroke)
     if not ui.rolling then
         return nil
     end
+    _cap_word_cache = {}
+    _cap_box_cache = {}
+    local ok, res = pcall(captureRollingAnchor, ui, stroke, prev_stroke)
+    _cap_word_cache = nil
+    _cap_box_cache = nil
+    if not ok then
+        return nil
+    end
+    return res
+end
+
+captureRollingAnchor = function(ui, stroke, prev_stroke)
     local doc = ui.document
     if not (doc.getWordFromPosition and doc.getScreenBoxesFromPositions and doc.getPageFromXPointer) then
         return nil
@@ -732,65 +835,65 @@ function ReflowAnchor.capture(ui, stroke, prev_stroke)
     local is_highlighter = (stroke.tool == "highlighter" or stroke.tool == "accent")
     local is_open_line = (end_to_end_x >= bw * 0.58) and (path_len <= 1 or chord >= path_len * 0.70)
     local is_flat_horizontal = (bw >= 20) and (is_highlighter or bw >= bh * 1.8)
+    local diag = sqrt(bw * bw + bh * bh)
+    local is_big_enclosure = (bw >= 44 and bh >= 24 and diag > 0 and chord <= diag * 0.40 and path_len >= diag * 2.1)
 
-    -- 0. Rigid multi-stroke handwriting cohesion (ONLY for whitespace/margin notes!):
-    -- NEVER hijack highlighters, underlines/spans, or strokes sitting directly on/under a different word!
-    if not is_highlighter and not (is_open_line and is_flat_horizontal)
+    -- 0. Rigid multi-stroke handwriting cohesion (works BOTH in margins AND when writing over book text!):
+    -- Keeps consecutive handwritten letters/dots together as ONE intact group so font-size changes
+    -- NEVER scatter letters across different lines. Still never hijacks highlighters, underlines, or word circles!
+    if not is_highlighter and not (is_open_line and is_flat_horizontal) and not is_big_enclosure
             and prev_stroke and prev_stroke.anchor and prev_stroke.page == stroke.page then
         local pa = prev_stroke.anchor
         local dt = abs((stroke.datetime or 0) - (prev_stroke.datetime or 0))
         if (pa.kind == "margin" or (pa.kind == "word" and not pa.enclosing))
-                and pa.xp0 and pa.xp1 and dt <= 4 then
+                and pa.xp0 and pa.xp1 and dt <= 3 then
             local pbbox = computeBbox(prev_stroke.points)
-            local near_limit = Screen and Screen.scaleBySize and Screen:scaleBySize(64) or 64
+            local near_limit = Screen and Screen.scaleBySize and Screen:scaleBySize(72) or 72
             if pbbox and distBboxToBbox(bbox, pbbox) <= near_limit then
-                -- Check if the new stroke sits directly on or immediately under a DIFFERENT word
-                local direct_c = queryWordAt(doc, cx, cy, 8)
-                local direct_s = queryWordAt(doc, p_start.x, p_start.y, 4)
-                local hits_different_word = (direct_c and direct_c.xp0 ~= pa.xp0)
-                    or (direct_s and direct_s.xp0 ~= pa.xp0)
-                if not hits_different_word then
-                    local pbox = getBoxForXPointers(doc, pa.xp0, pa.xp1, pa.seg)
-                    if pbox then
-                        -- Share the EXACT same rigid group origin & `below` as `prev_stroke` so
-                        -- multi-letter notes NEVER collide horizontally or split vertically!
-                        local margin = pa.margin
-                        return {
-                            v = 5,
-                            kind = margin and "margin" or "word",
-                            enclosing = false,
-                            xp0 = pa.xp0,
-                            xp1 = pa.xp1,
-                            seg = pa.seg,
-                            orig_x = pbox.x,
-                            orig_box_y = pbox.y,
-                            orig_y = pa.orig_y or (pa.below and (pbox.y + pbox.h) or pbox.y),
-                            orig_cx = pbox.x + pbox.w * 0.5,
-                            orig_cy = pbox.y + pbox.h * 0.5,
-                            orig_w = pbox.w,
-                            orig_h = pbox.h,
-                            orig_bbox_x0 = pa.group_origin_x or pa.orig_bbox_x0 or bbox.x0,
-                            orig_bbox_x1 = pa.group_origin_x1 or pa.orig_bbox_x1 or bbox.x1,
-                            group_origin_x = pa.group_origin_x or pa.orig_bbox_x0 or bbox.x0,
-                            group_origin_x1 = pa.group_origin_x1 or pa.orig_bbox_x1 or bbox.x1,
-                            below = pa.below,
-                            margin = margin,
-                            margin_dist = pa.margin_dist,
-                            orig_font_size = font_size,
-                            orig_rot = rot,
-                            orig_sw = sw,
-                            orig_sh = sh,
-                        }
-                    end
+                local pbox = getBoxForXPointers(doc, pa.xp0, pa.xp1, pa.seg)
+                if pbox then
+                    -- Share the EXACT same rigid group origin & `below` as `prev_stroke` so
+                    -- multi-letter handwritten words NEVER scatter when book text reflows!
+                    local margin = pa.margin
+                    return {
+                        v = 5,
+                        kind = margin and "margin" or "word",
+                        enclosing = false,
+                        xp0 = pa.xp0,
+                        xp1 = pa.xp1,
+                        seg = pa.seg,
+                        orig_x = pbox.x,
+                        orig_box_y = pbox.y,
+                        orig_y = pa.orig_y or (pa.below and (pbox.y + pbox.h) or pbox.y),
+                        orig_cx = pbox.x + pbox.w * 0.5,
+                        orig_cy = pbox.y + pbox.h * 0.5,
+                        orig_w = pbox.w,
+                        orig_h = pbox.h,
+                        orig_bbox_x0 = pa.group_origin_x or pa.orig_bbox_x0 or bbox.x0,
+                        orig_bbox_x1 = pa.group_origin_x1 or pa.orig_bbox_x1 or bbox.x1,
+                        group_origin_x = pa.group_origin_x or pa.orig_bbox_x0 or bbox.x0,
+                        group_origin_x1 = pa.group_origin_x1 or pa.orig_bbox_x1 or bbox.x1,
+                        below = pa.below,
+                        margin = margin,
+                        margin_dist = pa.margin_dist,
+                        orig_font_size = font_size,
+                        orig_rot = rot,
+                        orig_sw = sw,
+                        orig_sh = sh,
+                    }
                 end
             end
         end
     end
 
+    -- Fast blank-space guard: skip heavy span & dense-grid scans when there is NO text
+    -- anywhere near the stroke (e.g. blank area at the end of a chapter).
+    local text_near = hasTextNearBbox(doc, bbox, p_start, p_end, 64)
+
     -- 1. Dual-anchor (plus midpoint checkpoint) horizontal span for underlines / strikethroughs / highlighters!
     -- Allow natural hand slant on long 500-900px underlines (`bh <= max(box_h * 1.45, bw * 0.16)`)
     -- since `is_open_line` already strictly excludes closed circles & boxes!
-    if is_open_line and is_flat_horizontal then
+    if text_near and is_open_line and is_flat_horizontal then
         local w0, w1, w_mid = discoverSpanWords(doc, stroke.points, bbox, is_highlighter)
         if w0 and w1 and w0.box and w1.box then
             local box_y0 = min(w0.box.y, w1.box.y)
@@ -832,10 +935,16 @@ function ReflowAnchor.capture(ui, stroke, prev_stroke)
     end
 
     -- 2. General stroke (circle, box, arrow, freehand, multi-word circle, margin note)
-    local w, w_left, w_right, is_enclosing = findBestWordsForBbox(doc, bbox)
+    -- Only genuinely closed loops (start & end points meet) can be word-enclosing circles/ovals!
+    -- Open cursive handwriting (e.g. "eneme", "Deneme") must NEVER be treated as an enclosure!
+    local is_closed_shape = (diag >= 24) and (chord <= diag * 0.45) and (path_len >= diag * 1.9)
+    local w, w_left, w_right, is_enclosing
+    if text_near then
+        w, w_left, w_right, is_enclosing = findBestWordsForBbox(doc, bbox)
+    end
 
-    -- 2a. Multi-word enclosure (e.g. circle/box wrapping 2+ words on the same line!)
-    if w_left and w_right and w_left.box and w_right.box then
+    -- 2a. Multi-word enclosure (ONLY for genuine closed circles/boxes wrapping 2+ words!)
+    if is_closed_shape and w_left and w_right and w_left.box and w_right.box then
         local box_y0 = min(w_left.box.y, w_right.box.y)
         local box_y1 = max(w_left.box.y + w_left.box.h, w_right.box.y + w_right.box.h)
         local box_h = max(1, box_y1 - box_y0)
@@ -868,10 +977,10 @@ function ReflowAnchor.capture(ui, stroke, prev_stroke)
         }
     end
 
-    if not w then
+    if not w and text_near then
         w = findWordNear(doc, cx, cy, false)
     end
-    if not w then
+    if not w and text_near then
         local pts = stroke.points
         local sample_idxs = { 1, math.ceil(#pts * 0.5), #pts }
         for _, si in ipairs(sample_idxs) do
@@ -905,7 +1014,7 @@ function ReflowAnchor.capture(ui, stroke, prev_stroke)
     return {
         v = 5,
         kind = margin and "margin" or "word",
-        enclosing = (not margin) and (is_enclosing == true) or false,
+        enclosing = (not margin) and is_closed_shape and (is_enclosing == true) or false,
         xp0 = w.xp0,
         xp1 = w.xp1,
         seg = w.seg,

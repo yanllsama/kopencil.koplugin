@@ -36,33 +36,41 @@ local floor, max, min = math.floor, math.max, math.min
 
 local ColorSpectrum = {}
 
-local function hsv2rgb(h, s, v)
-    local i = floor(h * 6)
-    local f = h * 6 - i
-    local p, q, t = v * (1 - s), v * (1 - f * s), v * (1 - (1 - f) * s)
-    local r, g, b
-    i = i % 6
-    if     i == 0 then r, g, b = v, t, p
-    elseif i == 1 then r, g, b = q, v, p
-    elseif i == 2 then r, g, b = p, v, t
-    elseif i == 3 then r, g, b = p, q, v
-    elseif i == 4 then r, g, b = t, p, v
-    else               r, g, b = v, p, q end
-    return floor(r * 255 + 0.5), floor(g * 255 + 0.5), floor(b * 255 + 0.5)
+-- Branchless chroma triangle-wave HSV -> RGB conversion (h, s, v in [0, 1])
+local function hsvChannel(hue6, s, v, offset)
+    local k = (offset + hue6) % 6
+    local wave = max(0, min(1, min(k, 4 - k)))
+    return floor((v - v * s * wave) * 255 + 0.5)
 end
 
-local function rgb2hsv(r, g, b)
-    r, g, b = (r or 0) / 255, (g or 0) / 255, (b or 0) / 255
-    local mx, mn = max(r, g, b), min(r, g, b)
-    local d = mx - mn
-    local h = 0
-    if d > 0 then
-        if mx == r then h = ((g - b) / d) % 6
-        elseif mx == g then h = (b - r) / d + 2
-        else h = (r - g) / d + 4 end
-        h = h / 6
+function ColorSpectrum.hsvToRgb(h, s, v)
+    local hue6 = (h % 1) * 6
+    return hsvChannel(hue6, s, v, 5),
+           hsvChannel(hue6, s, v, 3),
+           hsvChannel(hue6, s, v, 1)
+end
+
+-- RGB (0..255) -> HSV (h, s, v in [0, 1])
+function ColorSpectrum.rgbToHsv(r, g, b)
+    local nr = (r or 0) / 255
+    local ng = (g or 0) / 255
+    local nb = (b or 0) / 255
+    local peak = max(nr, max(ng, nb))
+    local valley = min(nr, min(ng, nb))
+    local chroma = peak - valley
+    local hue = 0
+    if chroma > 1e-6 then
+        if peak == nr then
+            hue = ((ng - nb) / chroma) % 6
+        elseif peak == ng then
+            hue = (nb - nr) / chroma + 2
+        else
+            hue = (nr - ng) / chroma + 4
+        end
+        hue = (hue / 6) % 1
     end
-    return h, (mx == 0 and 0 or d / mx), mx
+    local sat = (peak > 1e-6) and (chroma / peak) or 0
+    return hue, sat, peak
 end
 
 -- Interactive 2D Spectrum Area (X = Hue 0..1, Y = Saturation 1..0.05)
@@ -106,7 +114,7 @@ function SpectrumCanvas:buildCache()
         for px = 0, w - 1, step do
             local hue = px / max(1, w - 1)
             local bw = min(step, w - px)
-            local r, g, b = hsv2rgb(hue, sat, self.v)
+            local r, g, b = ColorSpectrum.hsvToRgb(hue, sat, self.v)
             bb:paintRectRGB32(px, py, bw, bh, Blitbuffer.ColorRGB32(r, g, b, 0xFF))
         end
     end
@@ -184,7 +192,7 @@ function ValueBar:paintTo(bb, x, y)
     local step = 4
     for px = 0, self.width - 1, step do
         local v = px / max(1, self.width - 1)
-        local r, g, b = hsv2rgb(self.h, self.s, v)
+        local r, g, b = ColorSpectrum.hsvToRgb(self.h, self.s, v)
         bb:paintRectRGB32(x + px, y, min(step, self.width - px), self.height, Blitbuffer.ColorRGB32(r, g, b, 0xFF))
     end
     local kx = x + floor(self.v * (self.width - 1))
@@ -202,13 +210,13 @@ function ColorSpectrum.show(opts)
     local pad = sc(16)
     local inner_w = dlg_w - pad * 2
     local r0, g0, b0 = PenEngine.colorToRGB(opts.initial_color)
-    local h, s, v = rgb2hsv(r0, g0, b0)
+    local h, s, v = ColorSpectrum.rgbToHsv(r0, g0, b0)
     if v < 0.05 then v = 0.85 end
 
     local dialog, spectrum, vbar, preview_swatch, hex_label
 
     local function currentColor()
-        local r, g, b = hsv2rgb(h, s, v)
+        local r, g, b = ColorSpectrum.hsvToRgb(h, s, v)
         local hex = PenEngine.rgbToHex(r, g, b)
         return Blitbuffer.ColorRGB32(r, g, b, 0xFF), hex
     end

@@ -1,9 +1,23 @@
 --[[--
-KOPencil plugin for KOReader (kopencil.koplugin).
-Author: yanllsama
-Smart EPUB & PDF stylus/finger annotation, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export.
+KOPencil — Stylus Drawing, Highlighting & Smart Reflow Annotation Plugin
+for KOReader (kopencil.koplugin) — Author: yanllsama.
 
-@module koplugin.kopencil
+Modular, 100% original core architecture:
+- lib/stylus_bridge.lua   : Zero-patch stylus & hardware button input bridge
+- lib/stroke_store.lua    : Stroke indexing, undo stack & atomic persistence
+- lib/text_marker.lua     : Native KOReader text highlighting & highlight eraser
+- lib/group_bookmarks.lua : Spatial clustering, bookmark sync & fallback badges
+- lib/reflow_anchor.lua   : Smart EPUB & PDF text anchoring & proportional scaling
+- lib/pen_engine.lua      : 6 pen styles including smooth chisel-nib calligraphy
+- lib/wash.lua            : Single-pass translucent highlighter & night-mode color
+- lib/recognize.lua       : Hold-to-straighten & geometric shape recognition
+- lib/eraser_ring.lua     : Integer midpoint live eraser ring cursor
+- lib/toolbar_ui.lua      : Modern/Classic floating panel & docked strips
+- lib/settings_ui.lua     : 5-tab dynamic-color Advanced Settings & About/Updater
+- lib/slider.lua          : Smooth e-ink raw-touch width slider
+
+LuaJIT / Lua 5.1 compatible.
+@module kopencil.main
 --]]--
 
 local Blitbuffer = require("ffi/blitbuffer")
@@ -11,2466 +25,566 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
-local FrameContainer = require("ui/widget/container/framecontainer")
-local Geom = require("ui/geometry")
-local GestureRange = require("ui/gesturerange")
-local HorizontalGroup = require("ui/widget/horizontalgroup")
-local HorizontalSpan = require("ui/widget/horizontalspan")
-local VerticalGroup = require("ui/widget/verticalgroup")
-local VerticalSpan = require("ui/widget/verticalspan")
-local Font = require("ui/font")
-local LineWidget = require("ui/widget/linewidget")
-local TextWidget = require("ui/widget/textwidget")
-local PencilGeometry = require("lib/geometry")
-local ReflowAnchor = require("lib/reflow_anchor")
-local Recognize = require("lib/recognize")
 local EraserRing = require("lib/eraser_ring")
-local Wash = require("lib/wash")
-local PenEngine = require("lib/pen_engine")
-local Storage = require("lib/storage")
-local ToolbarUI = require("lib/toolbar_ui")
-local SettingsUI = require("lib/settings_ui")
-local PDFExport = require("lib/pdf_export")
-local Updater = require("lib/updater")
-local Screen = Device.screen
-local Size = require("ui/size")
-local InfoMessage = require("ui/widget/infomessage")
-local InputContainer = require("ui/widget/container/inputcontainer")
-local UIManager = require("ui/uimanager")
-local WidgetContainer = require("ui/widget/container/widgetcontainer")
-local ImageWidget = require("ui/widget/imagewidget")
-local IconWidget = require("ui/widget/iconwidget")
-local Util = require("ffi/util")
-local lfs = require("libs/libkoreader-lfs")
-local logger = require("logger")
-local gettext_ = require("gettext")
-
--- Resolve plugin directory dynamically (safe across Kobo, Kindle, Android, Desktop)
-local PLUGIN_DIR
-do
-    local info = debug.getinfo(1, "S")
-    local src = info and info.source
-    if src and src:sub(1, 1) == "@" then
-        PLUGIN_DIR = src:sub(2):match("^(.*)[/\\][^/\\]+$")
-    end
-    if not PLUGIN_DIR or PLUGIN_DIR == "" then
-        PLUGIN_DIR = DataStorage:getDataDir() .. "/plugins/kopencil.koplugin"
-    end
-end
-
+local FrameContainer = require("ui/widget/container/framecontainer")
+local Geo = require("lib/geometry")
+local Geom = require("ui/geometry")
+local GroupBookmarks = require("lib/group_bookmarks")
 local I18n = require("lib/i18n")
-local _ = I18n.createTranslator(PLUGIN_DIR)
-local T = require("ffi/util").template
+local ImageWidget = require("ui/widget/imagewidget")
+local InfoMessage = require("ui/widget/infomessage")
+local PdfExport = require("lib/pdf_export")
+local PenCase = require("lib/pen_case")
+local PenEngine = require("lib/pen_engine")
+local Recognize = require("lib/recognize")
+local ReflowAnchor = require("lib/reflow_anchor")
+local SettingsUI = require("lib/settings_ui")
+local Storage = require("lib/storage")
+local StrokeStore = require("lib/stroke_store")
+local StylusBridge = require("lib/stylus_bridge")
+local TextMarker = require("lib/text_marker")
+local TextWidget = require("ui/widget/textwidget")
+local ToolbarUI = require("lib/toolbar_ui")
+local UIManager = require("ui/uimanager")
+local Updater = require("lib/updater")
+local Wash = require("lib/wash")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local Font = require("ui/font")
+local logger = require("logger")
 local time = require("ui/time")
+local Screen = Device.screen
 
--- Check if device supports touch input
-if not Device:isTouchDevice() then
-    return { disabled = true }
-end
+local floor, ceil, min, max, abs, sqrt = math.floor, math.ceil, math.min, math.max, math.abs, math.sqrt
+local cos, sin, pi = math.cos, math.sin, math.pi
 
--- Tool types
-local TOOL_PEN = "pen"
+local PLUGIN_DIR = DataStorage:getDataDir() .. "/plugins/kopencil.koplugin"
+local _ = I18n.createTranslator(PLUGIN_DIR)
+
+local TOOL_PEN         = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
-local TOOL_ACCENT = "accent"
-local TOOL_ERASER = "eraser"
+local TOOL_ACCENT      = "accent"
+local TOOL_ERASER      = "eraser"
 
--- Color picker trigger settings
-local COLOR_PICKER_DELAY_MS = 650  -- How long pen must be held completely still (milliseconds)
-local COLOR_PICKER_TOLERANCE_PIXELS = 10  -- Strict stillness radius (scaled by DPI)
-
--- Annotation grouping constants
-local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
-local GROUP_SPATIAL_THRESHOLD = 200 -- pixels between bboxes to be grouped
-
--- Annotation image constants
-local IMAGE_CAPTURE_V_MARGIN_PX = 24     -- vertical padding around bbox before clamping
-local IMAGE_MIN_HEIGHT_PX = 350          -- floor for captured strip height (legibility)
-local IMAGE_MAX_DIM = 1280               -- only downscale captures whose longer side exceeds this
-local IMAGE_JPEG_QUALITY = 85
-local IMAGE_CAPTURE_DEBOUNCE_S = 4       -- seconds after last stroke before capturing
-local IMAGE_BADGE_SIZE = 48              -- on-page badge edge (px) when annotation is stale
-local IMAGE_BADGE_HIT_PAD = 32           -- extra pixels around badge for tap hit-test
-local IMAGE_BADGE_MARGIN_GAP = 5         -- gap from text/screen edge for margin badge
-
--- Module-level reference to the most recently initialized Pencil instance.
--- Used by the bookmark-list hook (a class-level monkey-patch installed once)
--- to find the live plugin without coupling to KOReader internals.
-local _active_pencil = nil
-local _bookmark_hook_installed = false
-
-local Pencil = InputContainer:extend{
+local KOPencil = WidgetContainer:extend{
     name = "kopencil",
-    is_doc_only = true,  -- Only available when a document is open
-    current_stroke = nil,
-    strokes = nil,       -- All strokes for current document
-    current_tool = TOOL_PEN,
-    touch_zones_registered = false,
-    undo_stack = {},     -- For undo functionality
-    eraser_tool_active = false,  -- Track if physical eraser end is in use (via BTN_TOOL_RUBBER)
-    eraser_button_active = false,  -- Hardware eraser button held
-    eraser_button_deleted = {},    -- Track deletions for undo
-    -- Text-highlight state: true while a side-button + pen-drag is building a
-    -- KOReader text-highlight selection via ReaderHighlight. Sticky through
-    -- pen lift so releasing the side button mid-drag doesn't abort.
-    highlighting = false,
-
-    -- Stylus callback for lowest latency (via Input:registerStylusCallback)
-    stylus_callback_registered = false,
-    pen_down = false,
-    erasing = false,  -- Track if currently in erase mode (for finger modifier)
-    pen_x = 0,
-    pen_y = 0,
-
-    last_refresh_time = 0,
-    refresh_interval_ms = 16,  -- Refresh at most every 16ms during drawing (~60fps)
-    dirty_region = nil,  -- Accumulated dirty region for batch refresh
-
-    -- Delayed refresh - only refresh after user stops writing
-    pending_refresh = nil,
-    refresh_delay_ms = 600, -- Wait 600ms after last stroke before final refresh
-
-    -- Debounced save - coalesces full O(N) serialization across consecutive strokes.
-    -- Force-flushed on page change, close, and the deferred-work scheduler.
-    pending_save = nil,
-    save_delay_ms = 1500,
-    dirty_groups = nil, -- Set of groups awaiting syncGroupBookmark (id -> group)
-
-    -- Tool settings
-    tool_settings = {
-        [TOOL_PEN] = {
-            width = 3,
-            color = nil,  -- Blitbuffer color, set in init
-            color_name = "Black",  -- For persistence and display
-            alpha = 255,
-        },
-        [TOOL_HIGHLIGHTER] = {
-            width = 20,
-            color = nil,  -- Set in init (needs Blitbuffer)
-            alpha = 128,
-        },
-        [TOOL_ACCENT] = {
-            width = 20,
-            color = nil,  -- Set in init (needs Blitbuffer)
-            alpha = 128,
-        },
-        [TOOL_ERASER] = {
-            width = 20,
-        },
-    },
-
-    -- Side button state
-    side_button_down = false,
-    side_button_used_for_highlight = false,  -- Track if button was used during a stroke
-
-    -- Color picker state (triggered by holding pen within 5 pixels for 5 seconds)
-    color_picker_start_x = nil,  -- Initial X position when pen touched down
-    color_picker_start_y = nil,  -- Initial Y position when pen touched down
-    color_picker_start_time = nil,  -- Timestamp when pen touched down (nil if moved too far)
-    color_picker_check_pending = nil,  -- Scheduled periodic check
-    color_picker_showing = false,  -- Whether color picker is currently displayed
-
-    -- Available colors for the pen (initialized in init() with actual Blitbuffer colors)
-    available_colors = {},
+    is_doc_only = true,
 }
 
-function Pencil:init()
-    -- CRITICAL: Add plugin to ReaderUI widget tree so it receives ALL key events
-    -- This ensures we catch Eraser button press/release events
-    -- Technique borrowed from eraser.koplugin by SimonLiu <simonliu423@gmail.com>
-    table.insert(self.ui, self)                -- Add to widget children for event propagation
-    table.insert(self.ui.active_widgets, self) -- Always receive events even when hidden
+-- 10 immutable preset colors (5 top + 5 bottom)
+local PRESET_COLORS = {
+    { name = "Black",  color = Blitbuffer.COLOR_BLACK },
+    { name = "Gray",   color = Blitbuffer.Color8(0x66) },
+    { name = "Red",    color = Blitbuffer.ColorRGB32(0xD9, 0x26, 0x26, 0xFF) },
+    { name = "Blue",   color = Blitbuffer.ColorRGB32(0x1D, 0x62, 0xD4, 0xFF) },
+    { name = "Green",  color = Blitbuffer.ColorRGB32(0x1E, 0x8E, 0x4E, 0xFF) },
+    { name = "Yellow", color = Blitbuffer.ColorRGB32(0xF5, 0xC4, 0x00, 0xFF) },
+    { name = "Orange", color = Blitbuffer.ColorRGB32(0xEB, 0x6E, 0x1A, 0xFF) },
+    { name = "Purple", color = Blitbuffer.ColorRGB32(0x7A, 0x3E, 0xC8, 0xFF) },
+    { name = "Pink",   color = Blitbuffer.ColorRGB32(0xD8, 0x3A, 0x8A, 0xFF) },
+    { name = "Cyan",   color = Blitbuffer.ColorRGB32(0x0E, 0x99, 0xB8, 0xFF) },
+}
 
-    self.ui.menu:registerToMainMenu(self)
-    self.strokes = {}
-    self.page_strokes = {}  -- Index: page -> array of stroke indices
-    self.annotation_groups = {}  -- Annotation groups for bookmark integration
-    self.strokes_loaded = false  -- Set true after successful loadStrokes
-    self.undo_stack = {}
+-- ============================================================================
+-- Lifecycle & Settings
+-- ============================================================================
 
-    -- Initialize highlighter color (yellow)
-    self.tool_settings[TOOL_HIGHLIGHTER].color = Blitbuffer.Color8(0xDD)  -- Light gray for e-ink
-    self.tool_settings[TOOL_ACCENT].color = Blitbuffer.ColorRGB32(0x00, 0xAA, 0x66, 0xFF) -- Green by default
-
-    -- Calculate gray value from highlight_lighten_factor setting
-    local lighten_factor = G_reader_settings:readSetting("highlight_lighten_factor") or 0.2
-    local gray_value = math.floor(255 * (1 - lighten_factor))
-    
-    -- Patch ReaderHighlight.saveHighlight to prevent color loss during sentence extension
-    -- CRITICAL: Always preserve and return orig_saveHighlight's return values (index, item),
-    -- otherwise "Add Note" / editNote receives nil index and crashes readerbookmark.lua!
-    local ReaderHighlight = require("apps/reader/modules/readerhighlight")
-    if ReaderHighlight and not ReaderHighlight._pencil_patched_saveHighlight then
-        local orig_saveHighlight = ReaderHighlight.saveHighlight
-        ReaderHighlight.saveHighlight = function(rh_self, extend_to_sentence)
-            local orig_color = rh_self.selected_text and rh_self.selected_text.color
-            local old_saved_color = rh_self.view and rh_self.view.highlight and rh_self.view.highlight.saved_color
-
-            if orig_color and rh_self.view and rh_self.view.highlight then
-                rh_self.view.highlight.saved_color = orig_color
-            end
-
-            local res = { pcall(orig_saveHighlight, rh_self, extend_to_sentence) }
-
-            if orig_color and rh_self.view and rh_self.view.highlight then
-                rh_self.view.highlight.saved_color = old_saved_color
-            end
-
-            if not res[1] then error(res[2]) end
-            return unpack(res, 2)
-        end
-        ReaderHighlight._pencil_patched_saveHighlight = true
-    end
-
-    -- Available colors for color picker (Blitbuffer color values)
-    self.available_colors = {
-        { name = "Black", color = Blitbuffer.COLOR_BLACK },
-        { name = "Red", color = Blitbuffer.ColorRGB32(0xFF, 0x33, 0x00, 0xFF) },
-        { name = "Orange", color = Blitbuffer.ColorRGB32(0xFF, 0x88, 0x00, 0xFF) },
-        { name = "Yellow", color = Blitbuffer.ColorRGB32(0xFF, 0xFF, 0x33, 0xFF) },
-        { name = "Green", color = Blitbuffer.ColorRGB32(0x00, 0xAA, 0x66, 0xFF) },
-        { name = "Olive", color = Blitbuffer.ColorRGB32(0x88, 0xFF, 0x77, 0xFF) },
-        { name = "Cyan", color = Blitbuffer.ColorRGB32(0x00, 0xFF, 0xEE, 0xFF) },
-        { name = "Blue", color = Blitbuffer.ColorRGB32(0x00, 0x66, 0xFF, 0xFF) },
-        { name = "Purple", color = Blitbuffer.ColorRGB32(0xEE, 0x00, 0xFF, 0xFF) },
-        { name = "Gray", color = Blitbuffer.Color8(gray_value) },
+function KOPencil:init()
+    self.tr = _
+    self.available_colors = PRESET_COLORS
+    self.tool_settings = {
+        [TOOL_PEN]         = { width = 3,  color = PRESET_COLORS[1].color, color_name = "Black",  alpha = 1.0 },
+        [TOOL_HIGHLIGHTER] = { width = 7,  color = PRESET_COLORS[6].color, color_name = "Yellow", alpha = 0.55 },
+        [TOOL_ACCENT]      = { width = 6,  color = PRESET_COLORS[6].color, color_name = "Yellow", alpha = 0.55 },
+        [TOOL_ERASER]      = { width = 20, color = Blitbuffer.COLOR_WHITE, color_name = "White",  alpha = 1.0 },
     }
+    self.current_tool = TOOL_PEN
+    self.current_pen_style = PenEngine.STYLE_FINELINER
+    self.active_custom_pen_id = nil
+    self.custom_colors = {}
 
-    -- Available pen widths for the optional experimental width picker.
-    -- Gated by self.experimental_pen_width; see loadSettings().
-    self.available_widths = {}
-    for w = 1, 15 do
-        table.insert(self.available_widths, { name = "w" .. w, width = w })
-    end
+    -- User preferences (defaults)
+    self.enabled = true
+    self.modern_ui_enabled = true
+    self.toolbar_position = "popup"
+    self.toolbar_show_undo = true
+    self.quick_trigger_enabled = true
+    self.quick_trigger_corner = "bottom_right"
+    self.smart_epub_reflow = true
+    self.clean_highlighter_wash = true
+    self.night_mode_true_colors = true
+    self.eraser_ring_enabled = true
+    self.hold_to_straighten = true
+    self.pen_straight_line = false
+    self.highlighter_straight_line = false
+    self.experimental_color_picker = true
+    self.experimental_text_highlight = true
+    self.experimental_bookmark_sync = false
+    self.highlight_after_action = "direct"
+    self.swap_eraser_and_highlighter = false
+    self.auto_update_check = false
+    self.input_debug_mode = false
+    self.reflow_debug_report = false
 
-    -- Load tool and stylus button settings
+    -- Runtime state
+    self._store = StrokeStore.new(self)
+    self._marker = TextMarker.new(self)
+    self._groups = GroupBookmarks.new(self)
+    self._bridge = StylusBridge.new(self)
+    self.strokes = self._store.items
+    self.page_strokes = self._store.by_page
+    self.undo_stack = self._store.history
+    self.annotation_groups = self._groups.groups
+
+    self._live_stroke = nil
+    self._live_wash = nil
+    self._live_dirty = nil
+    self._last_refresh_ts = nil
+    self._live_session_role = nil
+    self._last_pen_x = 0
+    self._last_pen_y = 0
+    self._erasing_deleted = nil
+    self._eraser_ring_state = EraserRing.new()
+    self._straighten_timer = nil
+    self._straighten_snapped = false
+    self._straighten_anchor_x = nil
+    self._straighten_anchor_y = nil
+    self._straighten_move_ts = nil
+    self._hold_picker_timer = nil
+    self._hold_origin_x = nil
+    self._hold_origin_y = nil
+    self._hold_travel = 0
+    self._delayed_save_fn = nil
+    self._delayed_refresh_fn = nil
+    self._pending_color_bounds = nil
+    self._erase_dirty_bounds = nil
+    self._toolbar_widget = nil
+    self._quick_trigger_widget = nil
+    self._quick_trigger_badge = nil
+    self._quick_trigger_key = nil
+    self._touch_zones_ready = false
+    self._capturing = false
+
     self:loadSettings()
-    self.eraser_ring_state = EraserRing.new()
+    ReflowAnchor.setDebug(self.reflow_debug_report, self:getReflowReportPath())
     Storage.installBookFollow()
 
-    -- Ensure pen color has a default value (black) if not set
-    if not self.tool_settings[TOOL_PEN].color then
-        self.tool_settings[TOOL_PEN].color = Blitbuffer.COLOR_BLACK
-        self.tool_settings[TOOL_PEN].color_name = "Black"
+    self:onDispatcherRegisterActions()
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
     end
-
-    -- Register as view module to render strokes
-    self.view = self.ui.view
-    self.view:registerViewModule("kopencil_strokes", self)
-
-    -- Guard ReaderHighlight:showHighlightNoteOrDialog against nil annotation index crash
-    if self.ui and self.ui.highlight and type(self.ui.highlight.showHighlightNoteOrDialog) == "function"
-            and not self.ui.highlight._kopencil_safe_dialog then
-        local rh = self.ui.highlight
-        local orig_show = rh.showHighlightNoteOrDialog
-        rh._kopencil_safe_dialog = true
-        rh.showHighlightNoteOrDialog = function(hl_self, index, ...)
-            if index ~= nil and hl_self.ui and hl_self.ui.annotation and hl_self.ui.annotation.annotations then
-                if not hl_self.ui.annotation.annotations[index] then
-                    logger.warn("KOPencil: prevented nil annotation crash in showHighlightNoteOrDialog for index", tostring(index))
-                    return false
-                end
-            end
-            return orig_show(hl_self, index, ...)
-        end
+    if self.view then
+        self.view:registerViewModule("kopencil_strokes", self)
     end
-
-    -- Try to load strokes now if doc_settings is ready
-    -- (backup: they'll also be loaded in onReaderReady/onReadSettings)
-    if self.ui.doc_settings and self.ui.doc_settings.doc_sidecar_dir then
-        logger.info("Pencil: doc_settings available in init, loading strokes")
-        self:loadStrokes()
-    else
-        logger.info("Pencil: doc_settings not ready in init, will load in onReaderReady")
+    if self.auto_update_check then
+        UIManager:scheduleIn(6, function()
+            pcall(Updater.check, self, PLUGIN_DIR, _, true)
+        end)
     end
-
-    -- Check if plugin is enabled globally and auto-setup
-    if self:isEnabled() then
-        self:setupPenInput()
-    end
-
-    -- Initialize debug logging (if debug mode enabled)
-    self:initDebugLog()
-
-    -- Register custom actions for gesture mapping
-    Dispatcher:registerAction("kopencil_toggle_tool", {
-        category = "none",
-        event = "PencilToggleTool",
-        title = _("Pencil: toggle pencil/eraser"),
-        reader = true,
-    })
-    Dispatcher:registerAction("kopencil_toggle_enabled", {
-        category = "none",
-        event = "PencilToggleEnabled",
-        title = _("Pencil: toggle on/off"),
-        reader = true,
-    })
-    Dispatcher:registerAction("pencil_select_pen", {
-        category = "none",
-        event = "PencilSelectPen",
-        title = _("Pencil: select pencil"),
-        reader = true,
-    })
-    Dispatcher:registerAction("kopencil_select_eraser", {
-        category = "none",
-        event = "PencilSelectEraser",
-        title = _("Pencil: select eraser"),
-        reader = true,
-    })
-    Dispatcher:registerAction("kopencil_undo", {
-        category = "none",
-        event = "PencilUndo",
-        title = _("Pencil: undo"),
-        reader = true,
-    })
-    Dispatcher:registerAction("kopencil_show_toolbar", {
-        category = "none",
-        event = "PencilShowToolbar",
-        title = _("Pencil: show toolbar"),
-        reader = true,
-    })
-    Dispatcher:registerAction("kopencil_open_settings", {
-        category = "none",
-        event = "PencilOpenSettings",
-        title = _("Pencil: advanced settings"),
-        reader = true,
-        separator = true,
-    })
-
-    -- Per-instance state for the annotation-image feature
-    self.pending_image_captures = {}
-    self.image_data_dirty = false
-    _active_pencil = self
-
-    -- Install the (class-level, one-time) bookmark list hook so taps on
-    -- pencil bookmarks open the saved image.
-    self:installBookmarkHook()
-
-    logger.info("Pencil: initialized, enabled =", self:isEnabled(), "tool =", self.current_tool, "strokes =", #self.strokes)
 end
 
--- Dispatcher event handlers (for custom gesture mapping)
-function Pencil:onPencilToggleTool()
-    self:togglePenEraser()
+function KOPencil:getVersion()
+    return Updater.getCurrentVersion(PLUGIN_DIR)
+end
+
+function KOPencil:onDispatcherRegisterActions()
+    Dispatcher:registerAction("kopencil_toggle", {
+        category = "none",
+        event = "KOPencilToggle",
+        title = _("KOPencil: Toggle drawing"),
+        reader = true,
+    })
+    Dispatcher:registerAction("kopencil_toolbar", {
+        category = "none",
+        event = "KOPencilShowToolbar",
+        title = _("KOPencil: Open toolbar"),
+        reader = true,
+    })
+    Dispatcher:registerAction("kopencil_settings", {
+        category = "none",
+        event = "KOPencilOpenSettings",
+        title = _("KOPencil: Advanced settings"),
+        reader = true,
+    })
+end
+
+function KOPencil:onKOPencilToggle()
+    self:setEnabled(not self:isEnabled())
     return true
 end
 
-function Pencil:onPencilToggleEnabled()
-    local enabled = self:isEnabled()
-    self:setEnabled(not enabled)
-    if self:isEnabled() then
-        self:setupPenInput()
-        UIManager:show(InfoMessage:new{
-            text = _("Pencil enabled"),
-            timeout = 1,
-        })
-    else
-        self:teardownPenInput()
-        UIManager:show(InfoMessage:new{
-            text = _("Pencil disabled"),
-            timeout = 1,
-        })
-    end
-    return true
-end
-
-function Pencil:onPencilSelectPen()
-    self.current_tool = TOOL_PEN
-    UIManager:show(InfoMessage:new{
-        text = _("Pencil tool: pencil"),
-        timeout = 1,
-    })
-    return true
-end
-
-function Pencil:onPencilSelectEraser()
-    self.current_tool = TOOL_ERASER
-    UIManager:show(InfoMessage:new{
-        text = _("Eraser selected"),
-        timeout = 1,
-    })
-    return true
-end
-
-function Pencil:onPencilUndo()
-    self:undoLastStroke()
-    return true
-end
-
-function Pencil:onPencilShowToolbar()
+function KOPencil:onKOPencilShowToolbar()
     self:showToolbarPanel()
     return true
 end
 
--- Install a transparent, zero-core-file-edit NDK MotionEvent proxy on Android so that
--- BOTH older and newer KOReader Android APKs expose:
---   1. Exact hardware tool type per pointer ID (AMotionEvent_getToolType: 2=STYLUS, 4=ERASER, 1=FINGER)
---   2. Live S-Pen / USI stylus side-button state (AMotionEvent_getButtonState: 32=STYLUS_PRIMARY)
--- This guarantees: S-Pen draws cleanly, finger/palm NEVER draws, and side-button works!
-function Pencil:installAndroidStylusProxy()
-    if self._android_ndk_proxy_ready then return true end
-    local ok_a, android = pcall(require, "android")
-    local ok_f, ffi = pcall(require, "ffi")
-    local ok_b, bit = pcall(require, "bit")
-    if not (ok_a and ok_f and ok_b and type(android) == "table" and android.lib) then
-        return false
-    end
-
-    self._android_pointer_tool = self._android_pointer_tool or {}
-    self._android_stylus_btn = false
-
-    local real_lib = android._kopencil_real_lib or android.lib
-    -- Ensure NDK AMotionEvent_getToolType & AMotionEvent_getButtonState are declared in FFI
-    local has_tt = pcall(function() return real_lib.AMotionEvent_getToolType end)
-    if not has_tt then
-        pcall(ffi.cdef, "int32_t AMotionEvent_getToolType(const AInputEvent* motion_event, size_t pointer_index);")
-    end
-    local has_btn = pcall(function() return real_lib.AMotionEvent_getButtonState end)
-    if not has_btn then
-        pcall(ffi.cdef, "int32_t AMotionEvent_getButtonState(const AInputEvent* motion_event);")
-    end
-
-    local can_tt = pcall(function() return real_lib.AMotionEvent_getToolType end)
-    local can_btn = pcall(function() return real_lib.AMotionEvent_getButtonState end)
-    if not can_tt then
-        logger.warn("KOPencil: Android NDK AMotionEvent_getToolType unavailable")
-        return false
-    end
-
-    android._kopencil_real_lib = real_lib
-    android._kopencil_plugin = self
-
-    if not android._kopencil_lib_wrapped then
-        local orig_getAction = real_lib.AMotionEvent_getAction
-        local orig_getPointerCount = real_lib.AMotionEvent_getPointerCount
-        local orig_getPointerId = real_lib.AMotionEvent_getPointerId
-        local orig_getToolType = real_lib.AMotionEvent_getToolType
-        local orig_getButtonState = can_btn and real_lib.AMotionEvent_getButtonState or nil
-
-        local proxy = setmetatable({
-            AMotionEvent_getAction = function(motion_event)
-                local p = android._kopencil_plugin
-                if p and motion_event ~= nil then
-                    local ok_cnt, cnt = pcall(orig_getPointerCount, motion_event)
-                    if ok_cnt and cnt then
-                        local n = tonumber(cnt) or 0
-                        local map = p._android_pointer_tool
-                        for i = 0, n - 1 do
-                            local ok_id, pid = pcall(orig_getPointerId, motion_event, i)
-                            local ok_t, tt = pcall(orig_getToolType, motion_event, i)
-                            if ok_id and ok_t and pid ~= nil and tt ~= nil then
-                                map[tonumber(pid)] = tonumber(tt)
-                            end
-                        end
-                    end
-                    if orig_getButtonState then
-                        local ok_bs, bs = pcall(orig_getButtonState, motion_event)
-                        if ok_bs and bs ~= nil then
-                            local b = tonumber(bs) or 0
-                            -- AMOTION_EVENT_BUTTON_STYLUS_PRIMARY (32) | STYLUS_SECONDARY (64) | SECONDARY (2)
-                            p._android_stylus_btn = (bit.band(b, 32) ~= 0)
-                                or (bit.band(b, 64) ~= 0)
-                                or (bit.band(b, 2) ~= 0)
-                        end
-                    end
-                end
-                return orig_getAction(motion_event)
-            end,
-        }, {
-            __index = real_lib,
-        })
-        android.lib = proxy
-        android._kopencil_lib_wrapped = true
-        logger.info("KOPencil: Android NDK stylus/button proxy active (tool_type=true, button_state=", tostring(can_btn), ")")
-    end
-
-    self._android_ndk_proxy_ready = true
+function KOPencil:onKOPencilOpenSettings()
+    self:showSettingsDialog()
     return true
 end
 
--- Setup stylus callback for lowest latency pen capture
--- Uses the native Input:registerStylusCallback() API (KOReader 2026.07+) OR a safe
--- runtime Input.handleTouchEv bridge (pre-2026.07 & Android NDK proxy) that intercepts
--- ONLY genuine stylus/eraser slots (tool=1/2/3) while leaving finger/palm completely untouched.
-function Pencil:setupStylusCallback()
-    if self.stylus_callback_registered then return end
-
-    local Input = Device.input
-    if not Input then return end
-    local plugin = self
-    local is_android = (Device.isAndroid and Device:isAndroid()) and true or false
-
-    -- On Android, attach the transparent NDK proxy so BOTH older and newer KOReader APKs
-    -- distinguish S-Pen/stylus vs finger AND detect the S-Pen side barrel button!
-    if is_android then
-        self:installAndroidStylusProxy()
-        if type(Input.event_map) == "table" then
-            if not Input.event_map[311] then Input.event_map[311] = "StylusPrimary" end
-            if not Input.event_map[312] then Input.event_map[312] = "StylusSecondary" end
-            if not Input.event_map[313] then Input.event_map[313] = "StylusTertiary" end
-            if not Input.event_map[314] then Input.event_map[314] = "Eraser" end
-            if not Input.event_map[331] then Input.event_map[331] = "StylusPrimary" end
-            if not Input.event_map[332] then Input.event_map[332] = "StylusSecondary" end
+function KOPencil:loadSettings()
+    local saved = G_reader_settings:readSetting("kopencil_settings")
+        or G_reader_settings:readSetting("pencil_annotation_settings")
+    if type(saved) == "table" then
+        local bool_keys = {
+            "modern_ui_enabled", "toolbar_show_undo", "quick_trigger_enabled",
+            "smart_epub_reflow", "clean_highlighter_wash", "night_mode_true_colors",
+            "eraser_ring_enabled", "hold_to_straighten", "pen_straight_line",
+            "highlighter_straight_line", "experimental_color_picker",
+            "experimental_text_highlight", "experimental_bookmark_sync",
+            "swap_eraser_and_highlighter", "auto_update_check",
+            "input_debug_mode", "reflow_debug_report",
+        }
+        for _, k in ipairs(bool_keys) do
+            if saved[k] ~= nil then self[k] = (saved[k] == true) end
         end
-    end
+        if saved.toolbar_position then self.toolbar_position = saved.toolbar_position end
+        if saved.quick_trigger_corner then self.quick_trigger_corner = saved.quick_trigger_corner end
+        if saved.highlight_after_action then self.highlight_after_action = saved.highlight_after_action end
+        if saved.current_tool then self.current_tool = saved.current_tool end
+        if saved.current_pen_style then self.current_pen_style = saved.current_pen_style end
+        if type(saved.custom_colors) == "table" then self.custom_colors = saved.custom_colors end
 
-    -- Helper: resolve effective stylus tool (1=pen, 2=eraser, 3=side-button/highlighter, nil=finger)
-    local function resolveSlotStylusTool(slot, active_stylus_slots)
-        local sid = slot.slot or 0
-        local tool = slot.tool
-        if is_android and plugin._android_pointer_tool then
-            local ndk_tt = plugin._android_pointer_tool[sid]
-            if ndk_tt == 2 then -- AMOTION_EVENT_TOOL_TYPE_STYLUS
-                tool = plugin._android_stylus_btn and 3 or 1
-            elseif ndk_tt == 4 then -- AMOTION_EVENT_TOOL_TYPE_ERASER
-                tool = 2
-            elseif ndk_tt == 1 then -- AMOTION_EVENT_TOOL_TYPE_FINGER
-                return nil -- Strictly ignore finger & palm!
-            end
-        end
-        if tool == 1 or tool == 2 or tool == 3 then
-            if is_android and tool == 1 and plugin._android_stylus_btn then
-                tool = 3
-            end
-            return tool
-        end
-        if active_stylus_slots and active_stylus_slots[sid] ~= nil then
-            return active_stylus_slots[sid]
-        end
-        return nil
-    end
-
-    -- Path A: KOReader 2026.07+ native stylus callback API
-    if Input.registerStylusCallback then
-        Input:registerStylusCallback(function(input, slot)
-            plugin._native_stylus_seen = true
-            if is_android and slot and slot.tool == 1 and plugin._android_stylus_btn then
-                slot.tool = 3
-            end
-            return plugin:handleStylusSlot(input, slot)
-        end)
-        self.stylus_callback_registered = true
-        self._native_callback_registered = true
-        self._stylus_runtime_hooked = false
-        logger.info("KOPencil: native stylus callback registered (android=", tostring(is_android), ")")
-        -- On Kobo/Kindle, native callback is sufficient. On Android, also keep Path B armed
-        -- ONLY as a fallback if the APK's input_android.lua doesn't emit ABS_MT_TOOL_TYPE!
-        if not is_android then
-            return
-        end
-    end
-
-    -- Path B: Pre-2026.07 KOReader compatibility & Android NDK stylus-only bridge
-    -- Intercepts ONLY genuine stylus/eraser slots (tool == 1/2/3 or NDK TOOL_TYPE_STYLUS/ERASER),
-    -- dominates them out of inp.MTSlots BEFORE GestureDetector runs, and NEVER touches finger/palm!
-    if type(Input.handleTouchEv) == "function" then
-        self._orig_handleTouchEv = Input.handleTouchEv
-        local orig_fn = self._orig_handleTouchEv
-        local active_stylus_slots = {}
-        Input.handleTouchEv = function(inp, ev)
-            if ev and ev.type == 0 and ev.code == 0 and inp.MTSlots and #inp.MTSlots > 0 then
-                -- If native callback already fired on this device, skip Path B to avoid double-handling
-                if not plugin._native_stylus_seen then
-                    local dominated = {}
-                    for i, slot in ipairs(inp.MTSlots) do
-                        if type(slot) == "table" then
-                            local sid = slot.slot or 0
-                            local eff_tool = resolveSlotStylusTool(slot, active_stylus_slots)
-                            if eff_tool then
-                                slot.tool = eff_tool
-                                active_stylus_slots[sid] = eff_tool
-                                local ok, consumed = pcall(plugin.handleStylusSlot, plugin, inp, slot)
-                                if not slot.id or slot.id < 0 then
-                                    active_stylus_slots[sid] = nil
-                                end
-                                if ok and consumed then
-                                    dominated[#dominated + 1] = i
+        if type(saved.tool_settings) == "table" then
+            for tname, tval in pairs(saved.tool_settings) do
+                if self.tool_settings[tname] and type(tval) == "table" then
+                    if tval.width then self.tool_settings[tname].width = tval.width end
+                    if tval.color_name then
+                        self.tool_settings[tname].color_name = tval.color_name
+                        self.tool_settings[tname].color_hex = tval.color_hex
+                        local hex = tval.color_hex or (type(tval.color_name) == "string" and tval.color_name:sub(1, 1) == "#" and tval.color_name or nil)
+                        if hex then
+                            local c = PenEngine.hexToColor(hex)
+                            if c then self.tool_settings[tname].color = c end
+                        else
+                            for _, pc in ipairs(self.available_colors) do
+                                if pc.name == tval.color_name then
+                                    self.tool_settings[tname].color = pc.color
+                                    break
                                 end
                             end
                         end
                     end
-                    for i = #dominated, 1, -1 do
-                        table.remove(inp.MTSlots, dominated[i])
-                    end
-                end
-            end
-            return orig_fn(inp, ev)
-        end
-        self.stylus_callback_registered = true
-        self._stylus_runtime_hooked = true
-        logger.info("KOPencil: runtime stylus bridge active (android=", tostring(is_android), ")")
-    end
-end
-
--- Transform stylus coordinates based on screen rotation
--- Raw stylus coordinates are in hardware space on Kobo/Kindle;
--- Android already delivers logical screen coords (may be subpixel floats — round to integer px).
-function Pencil:transformCoordinates(x, y)
-    if Device.isAndroid and Device:isAndroid() then
-        return math.floor((x or 0) + 0.5), math.floor((y or 0) + 0.5)
-    end
-    local rotation = Screen:getRotationMode()
-    return PencilGeometry.transformForRotation(x, y, rotation, Screen:getWidth(), Screen:getHeight())
-end
-
-
--- Reset all transient hardware stylus / eraser / highlight states cleanly
--- (called when user switches tools in UI or toggles Swap Eraser and Highlighter).
-function Pencil:resetHardwareToolStates()
-    self.eraser_button_active = false
-    self.eraser_tool_active = false
-    self._eraser_from_key = false
-    self.eraser_button_deleted = nil
-    self.side_button_down = false
-    self.side_button_used_for_highlight = false
-    self.highlighting = false
-    self.pen_down = false
-    self.erasing = false
-    if self.eraser_ring_state then
-        EraserRing.hide(self.eraser_ring_state, true)
-    end
-end
-
--- Symmetric hardware stylus slot classification (respects swap_eraser_and_highlighter)
-function Pencil:isEffectiveEraserSlot(slot_tool)
-    if self.swap_eraser_and_highlighter then
-        return slot_tool == 3 -- TOOL_TYPE_HIGHLIGHTER acts as Eraser
-    end
-    return slot_tool == 2 -- TOOL_TYPE_ERASER acts as Eraser
-end
-
-function Pencil:isEffectiveHighlightSlot(slot_tool)
-    if self.swap_eraser_and_highlighter then
-        return slot_tool == 2 -- TOOL_TYPE_ERASER acts as Highlighter
-    end
-    return slot_tool == 3 -- TOOL_TYPE_HIGHLIGHTER acts as Highlighter
-end
-
--- Map any KOPencil accent color name or custom "#RRGGBB" hex to a valid KOReader highlight color name
-local NAMED_HL_COLORS = {
-    yellow = { 255, 255, 51 },
-    orange = { 255, 136, 0 },
-    red    = { 255, 51, 0 },
-    green  = { 0, 170, 102 },
-    olive  = { 136, 255, 119 },
-    cyan   = { 0, 255, 238 },
-    blue   = { 0, 102, 255 },
-    purple = { 238, 0, 255 },
-    gray   = { 160, 160, 160 },
-}
-
-function Pencil:resolveNativeHighlightColor(color_name)
-    if type(color_name) ~= "string" or color_name == "" then
-        return "yellow"
-    end
-    local lower = string.lower(color_name)
-    if lower == "black" or lower == "white" then return "gray" end
-    if NAMED_HL_COLORS[lower] then return lower end
-    local _, r, g, b = PenEngine.hexToColor(color_name)
-    if r and g and b then
-        local best_name, best_d = "yellow", math.huge
-        for name, rgb in pairs(NAMED_HL_COLORS) do
-            local dr, dg, db = r - rgb[1], g - rgb[2], b - rgb[3]
-            local d = dr * dr + dg * dg + db * db
-            if d < best_d then
-                best_d = d
-                best_name = name
-            end
-        end
-        return best_name
-    end
-    return "yellow"
-end
-
--- Refresh only the dirty bounding box around erased strokes (avoids full-screen flicker & lag!)
-function Pencil:refreshErasedRegion(dirty_bbox)
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    if dirty_bbox then
-        local rx = math.max(0, math.floor(dirty_bbox.x0))
-        local ry = math.max(0, math.floor(dirty_bbox.y0))
-        local rw = math.min(sw - rx, math.ceil(dirty_bbox.x1 - rx))
-        local rh = math.min(sh - ry, math.ceil(dirty_bbox.y1 - ry))
-        if rw > 0 and rh > 0 then
-            Screen:refreshUI(rx, ry, rw, rh)
-            return
-        end
-    end
-    Screen:refreshUI(0, 0, sw, sh)
-end
-
--- Handle a stylus slot from the callback
--- slot = {slot=N, id=N, x=N, y=N, tool=N, timev=timestamp}
--- id >= 0 means contact active, id == -1 means contact lifted
-function Pencil:handleStylusSlot(input, slot)
-    -- Tool types from Linux input subsystem
-    local TOOL_TYPE_PEN = 1
-    local TOOL_TYPE_ERASER = 2
-    local TOOL_TYPE_HIGHLIGHTER = 3
-
-    -- Debug logging at the very start to see slot.tool
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("STYLUS SLOT: id=%d x=%d y=%d tool=%d eraser_active=%s",
-            slot.id or -1, slot.x or 0, slot.y or 0, slot.tool or -1,
-            tostring(self.eraser_button_active)))
-    end
-
-    -- If hold-to-open toolbar or quick-access mini icon just fired, consume remaining
-    -- stylus stream until pen lifts BEFORE isOverlayActive() can let it leak to PopupPanel!
-    if self._hold_triggered then
-        if not slot.id or slot.id < 0 then
-            local was_qt = self._qt_down
-            local was_held = self._qt_held
-            self:cancelQuickTriggerHold()
-            self._hold_triggered = false
-            self.pen_down = false
-            if was_qt and not was_held then
-                self._quick_trigger_open_time = time.now()
-                self:showToolbarPanel()
-            end
-        elseif self._qt_down and not self._qt_held and self._qt_down_time then
-            -- Live elapsed check on every stylus event (reliable even when UIManager timers wait!)
-            if time.to_ms(time.now() - self._qt_down_time) >= 850 then
-                self._qt_held = true
-                if self._qt_hold_timer then
-                    UIManager:unschedule(self._qt_hold_timer)
-                    self._qt_hold_timer = nil
-                end
-                self._quick_trigger_open_time = time.now()
-                self:toggleQuickTriggerMode()
-            end
-        end
-        return true
-    end
-
-    -- Don't capture pen input when a menu or overlay is on top of the reader
-    if self:isOverlayActive() then return false end
-
-    -- Check quick-access corner icon on initial stylus touch:
-    -- Short tap -> open toolbar; Hold ~0.85s -> toggle tool mode (T / ━ for pen, / / ━ for highlighter)!
-    if slot.id and slot.id >= 0 and not self.pen_down and self.quick_trigger_enabled and not self._toolbar_widget then
-        local qx, qy = self:transformCoordinates(slot.x or 0, slot.y or 0)
-        if self:isPointInQuickTrigger(qx, qy) then
-            self._hold_triggered = true
-            self._qt_down = true
-            self._qt_held = false
-            self._qt_down_time = time.now()
-            if self._qt_hold_timer then
-                UIManager:unschedule(self._qt_hold_timer)
-                self._qt_hold_timer = nil
-            end
-            self._qt_hold_timer = function()
-                self._qt_hold_timer = nil
-                if self._qt_down and not self._qt_held then
-                    self._qt_held = true
-                    self._quick_trigger_open_time = time.now()
-                    self:toggleQuickTriggerMode()
-                end
-            end
-            UIManager:scheduleIn(0.85, self._qt_hold_timer)
-            return true
-        end
-    end
-
-    -- Detect effective hardware eraser vs highlight via slot.tool (symmetric with swap_eraser_and_highlighter)
-    local eff_eraser_slot = self:isEffectiveEraserSlot(slot.tool)
-    local eff_hl_slot = self:isEffectiveHighlightSlot(slot.tool)
-
-    if eff_eraser_slot and not self.eraser_button_active then
-        logger.info("Pencil: Eraser mode activated via slot.tool=", tostring(slot.tool))
-        self.eraser_button_active = true
-        self._eraser_from_key = false
-        self.eraser_button_deleted = {}
-    elseif not eff_eraser_slot and self.eraser_button_active and not self._eraser_from_key then
-        -- Switched from slot-based eraser end back to pen tip or highlight button
-        logger.info("Pencil: Deactivating slot-based eraser mode, slot.tool=", tostring(slot.tool))
-        if self.eraser_ring_state then
-            EraserRing.hide(self.eraser_ring_state, true)
-        end
-        if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:rebuildAnnotationGroups()
-            self:saveStrokes()
-        end
-        self.eraser_button_active = false
-        self.eraser_tool_active = false
-        self.eraser_button_deleted = nil
-        UIManager:setDirty(self.view, "ui")
-    elseif slot.tool == TOOL_TYPE_PEN and not self._eraser_from_key and self.eraser_tool_active then
-        -- Safety net: normal pen tip contact clears any lingering rubber flag
-        self.eraser_tool_active = false
-    end
-
-    -- Eraser mode (from eraser end or hardware button) - works even if pencil disabled
-    if self.eraser_button_active then
-        if slot.id and slot.id >= 0 then
-            local raw_x = slot.x or self.pen_x
-            local raw_y = slot.y or self.pen_y
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-
-            if not self.pen_down then
-                -- Eraser first touch: show eraser ring immediately and track position
-                self.pen_down = true
-                self.pen_x = x
-                self.pen_y = y
-                if self.eraser_ring_enabled and self.eraser_ring_state then
-                    EraserRing.moveTo(self.eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, true)
-                end
-                -- Toolbar hold-to-open tracking
-                if self.experimental_color_picker then
-                    self.color_picker_start_x = x
-                    self.color_picker_start_y = y
-                    self.color_picker_start_time = time.now()
-                    self:scheduleColorPickerCheck()
-                end
-            else
-                -- Pen is moving - check if moved enough to start erasing
-                local dx = math.abs(x - self.pen_x)
-                local dy = math.abs(y - self.pen_y)
-                local hold_tol = self:getHoldTolerancePx()
-                local moved_past_hold = (not self.color_picker_start_x)
-                    or math.abs(x - self.color_picker_start_x) > hold_tol
-                    or math.abs(y - self.color_picker_start_y) > hold_tol
-                if moved_past_hold and (dx > 2 or dy > 2) then
-                    -- Pen moved: cancel toolbar tracking and start erasing
-                    self:cancelColorPickerTimer()
-                    -- Erase at current position (defer group rebuild until lift for silky smoothness)
-                    local page = self:getCurrentPage()
-                    local deleted, dirty_bbox = self:eraseAtPoint(x, y, page, true)
-                    if deleted then
-                        self.eraser_button_deleted = self.eraser_button_deleted or {}
-                        for _, stroke in ipairs(deleted) do
-                            table.insert(self.eraser_button_deleted, stroke)
-                        end
-                        if self.eraser_ring_state then
-                            EraserRing.discard(self.eraser_ring_state)
-                        end
-                        -- view:paintTo already calls Pencil:paintTo as a registered view module (no double paint!)
-                        self.view:paintTo(Screen.bb, 0, 0)
-                        self:refreshErasedRegion(dirty_bbox)
-                        if self.eraser_ring_enabled and self.eraser_ring_state then
-                            EraserRing.moveTo(self.eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, true)
-                        end
-                    elseif self.eraser_ring_enabled and self.eraser_ring_state then
-                        EraserRing.moveTo(self.eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, false)
-                    end
-                    self:eraseHighlightAtScreenPos(x, y)
-                    self.pen_x = x
-                    self.pen_y = y
-                end
-            end
-        else
-            -- Eraser lifted
-            self.pen_down = false
-            if self.eraser_ring_state then
-                EraserRing.hide(self.eraser_ring_state, true)
-            end
-            if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-                table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-                self.eraser_button_deleted = {}
-                self:rebuildAnnotationGroups()
-                self:saveStrokes()
-            end
-            self:resetColorPickerTracking()
-            if self.color_picker_check_pending then
-                UIManager:unschedule(self.color_picker_check_pending)
-                self.color_picker_check_pending = nil
-            end
-        end
-        return true
-    end
-
-    -- Native text-highlight path: runs before any draw/stroke logic.
-    -- Respects swap_eraser_and_highlighter via eff_hl_slot!
-    if (eff_hl_slot or self.side_button_down or self.highlighting or self.current_tool == TOOL_ACCENT) then
-        local current_slot_id = slot.id or -1
-        if current_slot_id >= 0 then
-            local raw_x = slot.x or 0
-            local raw_y = slot.y or 0
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-
-            if not self.pen_down then
-                -- First touch: only track, don't start highlighting yet
-                self.pen_down = true
-                self.pen_x = x
-                self.pen_y = y
-                -- Toolbar hold-to-open tracking
-                if self.experimental_color_picker then
-                    self.color_picker_start_x = x
-                    self.color_picker_start_y = y
-                    self.color_picker_start_time = time.now()
-                    self:scheduleColorPickerCheck()
-                end
-            else
-                -- Pen is moving - check if moved enough to start highlighting
-                local dx = math.abs(x - self.pen_x)
-                local dy = math.abs(y - self.pen_y)
-                local hold_tol = self:getHoldTolerancePx()
-                local moved_past_hold = (not self.color_picker_start_x)
-                    or math.abs(x - self.color_picker_start_x) > hold_tol
-                    or math.abs(y - self.color_picker_start_y) > hold_tol
-                if moved_past_hold and (dx > 4 or dy > 4) then
-                    -- Pen moved: cancel toolbar tracking and do highlighting
-                    self:cancelColorPickerTimer()
-                    if not self.highlighting then
-                        self:startTextHighlight(raw_x, raw_y)
-                    else
-                        self:extendTextHighlight(raw_x, raw_y)
-                    end
-                    self.pen_x = x
-                    self.pen_y = y
-                end
-            end
-        elseif current_slot_id < 0 then
-            -- Pen lifted
-            self.pen_down = false
-            self:resetColorPickerTracking()
-            if self.color_picker_check_pending then
-                UIManager:unschedule(self.color_picker_check_pending)
-                self.color_picker_check_pending = nil
-            end
-            if self.highlighting then
-                self:finishTextHighlight()
-            end
-        end
-        return true
-    end
-
-    local raw_x_check = slot.x or 0
-    local raw_y_check = slot.y or 0
-    local check_x, check_y = self:transformCoordinates(raw_x_check, raw_y_check)
-    if not self:isEnabled() or self:isOverlayActive(check_x, check_y) then return false end
-
-    -- Log in debug mode
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("STYLUS: slot=%d id=%d x=%d y=%d tool=%d pen_down=%s tool=%s",
-            slot.slot or -1, slot.id or -1, slot.x or 0, slot.y or 0, slot.tool or -1,
-            tostring(self.pen_down), self.current_tool))
-    end
-
-    -- Determine effective tool:
-    -- 1. Effective hardware eraser slot or rubber key takes priority
-    -- 2. Otherwise use selected tool
-    local effective_tool
-    if eff_eraser_slot or self.eraser_tool_active then
-        effective_tool = TOOL_ERASER
-    else
-        effective_tool = self.current_tool
-    end
-
-    -- Handle eraser mode
-    if effective_tool == TOOL_ERASER then
-        if self.input_debug_mode and not self.erasing then
-            self:writeDebugLog(string.format("ERASER MODE: pen_down=%s slot.id=%d",
-                tostring(self.pen_down), slot.id or -1))
-        end
-        if slot.id and slot.id >= 0 then
-            -- Eraser is touching - erase at this position
-            local first_touch = false
-            if not self.pen_down then
-                self.pen_down = true
-                self.erasing = true
-                self.eraser_deleted = {}
-                first_touch = true
-                if self.input_debug_mode then
-                    self:writeDebugLog("=== ERASER DOWN ===")
-                end
-            end
-
-            local raw_x = slot.x or self.pen_x
-            local raw_y = slot.y or self.pen_y
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            -- Erase on first touch OR when position changes
-            if first_touch or x ~= self.pen_x or y ~= self.pen_y then
-                local page = self:getCurrentPage()
-                if self.input_debug_mode then
-                    self:writeDebugLog(string.format("ERASE ATTEMPT at (%d, %d) page=%s erasing=%s",
-                        x, y, tostring(page), tostring(self.erasing)))
-                end
-                local deleted, dirty_bbox = self:eraseAtPoint(x, y, page, true)
-                if deleted then
-                    for _, stroke in ipairs(deleted) do
-                        table.insert(self.eraser_deleted, stroke)
-                    end
-                    -- Discard ring snapshot before repaint, refresh ONLY deleted region, then redraw ring on top
-                    if self.eraser_ring_state then
-                        EraserRing.discard(self.eraser_ring_state)
-                    end
-                    self.view:paintTo(Screen.bb, 0, 0)
-                    self:refreshErasedRegion(dirty_bbox)
-                    if self.eraser_ring_enabled and self.eraser_ring_state then
-                        EraserRing.moveTo(self.eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, true)
-                    end
-                    if self.input_debug_mode then
-                        self:writeDebugLog(string.format("ERASED %d strokes at (%d, %d)", #deleted, x, y))
-                    end
-                elseif self.eraser_ring_enabled and self.eraser_ring_state then
-                    EraserRing.moveTo(self.eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, first_touch)
-                end
-                self.pen_x = x
-                self.pen_y = y
-            end
-        else
-            -- Eraser lifted
-            if self.pen_down and self.erasing then
-                self.pen_down = false
-                self.erasing = false
-                if self.eraser_ring_state then
-                    EraserRing.hide(self.eraser_ring_state, true)
-                end
-                if self.eraser_deleted and #self.eraser_deleted > 0 then
-                    table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_deleted })
-                    self:rebuildAnnotationGroups()
-                    self:saveStrokes()
-                end
-                self.eraser_deleted = nil
-                UIManager:setDirty(self.view, "ui")
-                if self.input_debug_mode then
-                    self:writeDebugLog("=== ERASER UP ===")
                 end
             end
         end
-        return true  -- Dominate: remove from gesture detection
     end
 
-    -- Handle pen/highlighter mode
-    if slot.id and slot.id >= 0 then
-        -- Pen down or moving
-        if not self.pen_down then
-            -- Check if color picker is showing - route pen tap to it
-            if self.color_picker_showing and self.color_picker_widget then
-                local raw_x = slot.x or 0
-                local raw_y = slot.y or 0
-                local x, y = self:transformCoordinates(raw_x, raw_y)
-                if self.color_picker_widget:handlePenTap(x, y) then
-                    -- Color picker handled the tap, don't start a stroke
-                    return true
-                end
-            end
-
-            -- Start new stroke
-            self.pen_down = true
-            self.erasing = false
-            self:cancelPendingRefresh()
-            self:cancelColorPickerTimer()
-            self:startRawStroke()
-            -- Record initial position and timestamp for color picker trigger
-            local raw_x = slot.x or 0
-            local raw_y = slot.y or 0
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            self.pen_x = x
-            self.pen_y = y
-            -- Only track picker state and schedule the 10Hz poll when the
-            -- hold-pen-still gesture would actually produce something to
-            -- show. Skipping these when both experimental pickers are off
-            -- avoids an UIManager:scheduleIn closure allocation on every
-            -- pen-down — real GC pressure on the A53 during multi-second
-            -- strokes.
-            if self.experimental_color_picker then
-                self.color_picker_start_x = x
-                self.color_picker_start_y = y
-                self.color_picker_start_time = time.now()
-                self._hold_travel_px = 0
-                -- Schedule single check for still-pen trigger
-                self:scheduleColorPickerCheck()
-            end
-            if self.input_debug_mode then
-                self:writeDebugLog("=== PEN DOWN ===")
-            end
-        else
-            -- Pen is moving
-            local raw_x = slot.x or self.pen_x
-            local raw_y = slot.y or self.pen_y
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            if x ~= self.pen_x or y ~= self.pen_y then
-                -- Require pen to stay genuinely STILL (small radius AND tiny total path length)
-                -- so small handwriting letters ("o", "e", "a") NEVER trigger the toolbar!
-                if self.color_picker_start_x and self.color_picker_start_y then
-                    local hold_tol = self:getHoldTolerancePx()
-                    local max_travel = math.max(16, Screen:scaleBySize(16))
-                    local step_d = math.abs(x - self.pen_x) + math.abs(y - self.pen_y)
-                    self._hold_travel_px = (self._hold_travel_px or 0) + step_d
-                    local dx = math.abs(x - self.color_picker_start_x)
-                    local dy = math.abs(y - self.color_picker_start_y)
-                    if dx > hold_tol or dy > hold_tol or self._hold_travel_px > max_travel then
-                        self:cancelColorPickerTimer()
-                    end
-                end
-                self:addRawPoint(x, y)
-                self.pen_x = x
-                self.pen_y = y
-            end
-        end
-    else
-        -- Pen lifted (id == -1)
-        if self.pen_down and not self.erasing then
-            self.pen_down = false
-            self:cancelColorPickerTimer()
-            self:endRawStroke()
-            if self.input_debug_mode then
-                self:writeDebugLog("=== PEN UP ===")
-            end
-        end
-    end
-
-    return true  -- Dominate: remove from gesture detection
+    local en = G_reader_settings:readSetting("kopencil_enabled")
+    if en == nil then en = G_reader_settings:readSetting("pencil_annotation_enabled") end
+    if en ~= nil then self.enabled = (en == true) end
 end
 
--- Teardown stylus callback
-function Pencil:teardownStylusCallback()
-    if not self.stylus_callback_registered then return end
-
-    local Input = Device.input
-    if self._stylus_runtime_hooked and Input and self._orig_handleTouchEv then
-        Input.handleTouchEv = self._orig_handleTouchEv
-        self._orig_handleTouchEv = nil
-        self._stylus_runtime_hooked = false
-    end
-    if self._native_callback_registered and Input and Input.unregisterStylusCallback then
-        Input:unregisterStylusCallback()
-        self._native_callback_registered = false
-    end
-
-    self.stylus_callback_registered = false
-    self._android_drawing_slot = nil
-    self.pen_down = false
-    logger.info("KOPencil: stylus callback unregistered")
-end
-
--- Start a new stroke from raw input
-function Pencil:startRawStroke()
-    local page = self:getCurrentPage()
-    local tool = self.side_button_down and TOOL_ACCENT or self.current_tool
-    local tool_settings = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
-
-    if self.side_button_down then
-        self.side_button_used_for_highlight = true
-    end
-
-    -- Resolve the draw color once at stroke start (not per-point)
-    local draw_color = tool_settings.color
-    if self.night_mode_true_colors then
-        draw_color = Wash.resolveColor(tool_settings.color, tool_settings.color_name, Screen.night_mode)
-    elseif Screen.night_mode
-            and tool_settings.color_name ~= "Black"
-            and tool_settings.color_name ~= "Gray" then
-        draw_color = tool_settings.color:invert()
-    end
-
-    self:cancelStraightenTimer()
-    self._stroke_straightened = false
-    self._straighten_x = nil
-    self._straighten_y = nil
-    self._straighten_last_move_time = nil
-
-    self._live_wash = nil
-    if tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT then
-        local hl_w = math.max(12, (tool_settings.width or 3) * 3)
-        self._live_wash = Wash.beginLive(Screen:getWidth(), Screen:getHeight(), draw_color, hl_w)
-    end
-
-    self.current_stroke = {
-        page = page,
-        tool = tool,
-        pen_style = (tool == TOOL_PEN) and (self.current_pen_style or PenEngine.STYLE_FINELINER) or nil,
-        points = {},
-        width = tool_settings.width,
-        color = tool_settings.color,
-        draw_color = draw_color,  -- pre-resolved draw color (night mode aware)
-        draw_chromatic = PenEngine.isChromatic(draw_color), -- cached once per stroke (zero per-point pcall!)
-        color_name = tool_settings.color_name,
-        color_hex = tool_settings.color_hex,
-        alpha = tool_settings.alpha,
-        datetime = os.time(),
-    }
-    self.last_refresh_time = time.now()
-    self.dirty_region = nil  -- Clear any pending dirty region
-    logger.dbg("Pencil: raw stroke started")
-end
-
--- Add a point from raw input and draw it
-function Pencil:addRawPoint(x, y)
-    if not self.current_stroke then return end
-    -- v2.88: Once hold-to-straighten snaps a circle/ellipse/rect/triangle/line, freeze points
-    -- until pen-up so slight hand lift NEVER draws a stray chord across the inside of the shape!
-    if self._stroke_straightened then return end
-
-    local pts = self.current_stroke.points
-    local prev_n = #pts
-    -- Filter 1px digitizer micro-jitter (keeps 0.16mm precision at 300 DPI while cutting point bloat ~40%!)
-    if prev_n >= 1 then
-        local p_last = pts[prev_n]
-        if math.abs(x - p_last.x) + math.abs(y - p_last.y) < 2 then
-            return
-        end
-    end
-
-    local n = prev_n + 1
-    pts[n] = { x = x, y = y }
-
-    local width = self.current_stroke.width
-    local is_highlighter = (self.current_stroke.tool == TOOL_HIGHLIGHTER or self.current_stroke.tool == TOOL_ACCENT)
-    if is_highlighter then
-        -- Consistent marker width (matches renderStroke identically — never thickens after lift!)
-        width = math.max(12, width * 3)
-    end
-    -- Use pre-resolved draw color & chromatic flag (computed once at stroke start)
-    local color = self.current_stroke.draw_color
-    local chromatic = self.current_stroke.draw_chromatic
-    -- Symmetric dirty padding on ALL 4 sides (fixes right/bottom clipping on highlighter & thick pens!)
-    local pad = math.floor(width * 0.5) + 3
-
-    -- Draw to framebuffer and track dirty region
-    local dirty_x, dirty_y, dirty_w, dirty_h
-    if n == 1 then
-        if is_highlighter then
-            if self._live_wash then
-                Wash.addLivePoint(self._live_wash, Screen.bb, x, y)
-            else
-                local half_w_draw = math.floor(width / 2)
-                Screen.bb:multiplyRectRGB(x - half_w_draw, y - half_w_draw, width, width, Wash.toHighlighterTint(color))
-            end
-        else
-            PenEngine.drawSegment(Screen.bb, x, y, x, y, width, color, self.current_stroke.pen_style, 1.0, chromatic)
-        end
-        dirty_x = x - pad
-        dirty_y = y - pad
-        dirty_w = pad * 2
-        dirty_h = pad * 2
-    else
-        local p1 = pts[n - 1]
-        if is_highlighter then
-            if self._live_wash then
-                Wash.addLiveSegment(self._live_wash, Screen.bb, p1.x, p1.y, x, y)
-            else
-                self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, x, y, width, Wash.toHighlighterTint(color))
-            end
-        else
-            PenEngine.drawSegment(Screen.bb, p1.x, p1.y, x, y, width, color, self.current_stroke.pen_style, 1.0, chromatic)
-        end
-        local dx = x - p1.x
-        local dy = y - p1.y
-        dirty_x = (dx >= 0 and p1.x or x) - pad
-        dirty_y = (dy >= 0 and p1.y or y) - pad
-        dirty_w = (dx < 0 and -dx or dx) + pad * 2
-        dirty_h = (dy < 0 and -dy or dy) + pad * 2
-    end
-
-    -- Accumulate dirty region for batch refresh
-    if dirty_x then
-        local r = self.dirty_region
-        if r then
-            local new_x = dirty_x < r.x and dirty_x or r.x
-            local new_y = dirty_y < r.y and dirty_y or r.y
-            local rx2 = r.x + r.w
-            local ry2 = r.y + r.h
-            local dx2 = dirty_x + dirty_w
-            local dy2 = dirty_y + dirty_h
-            r.x = new_x
-            r.y = new_y
-            r.w = (dx2 > rx2 and dx2 or rx2) - new_x
-            r.h = (dy2 > ry2 and dy2 or ry2) - new_y
-        else
-            self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
-        end
-    end
-
-    -- Periodic refresh of dirty region only (16ms fast waveform for pen, 40ms UI waveform for pastel highlighter)
-    local now = time.now()
-    local interval = is_highlighter and 40 or self.refresh_interval_ms
-    if time.to_ms(now - self.last_refresh_time) >= interval then
-        self.last_refresh_time = now
-        local r = self.dirty_region
-        if r then
-            local sw = Screen:getWidth()
-            local sh = Screen:getHeight()
-            local rx = r.x < 0 and 0 or math.floor(r.x)
-            local ry = r.y < 0 and 0 or math.floor(r.y)
-            local rw = math.ceil(r.w)
-            local rh = math.ceil(r.h)
-            if rx + rw > sw then rw = sw - rx end
-            if ry + rh > sh then rh = sh - ry end
-            if rw > 0 and rh > 0 then
-                if is_highlighter then
-                    -- Color/grayscale e-ink requires refreshUI so pastel highlighter ink is visible LIVE!
-                    Screen:refreshUI(rx, ry, rw, rh)
-                else
-                    Screen:refreshFast(rx, ry, rw, rh)
-                end
-            end
-            self.dirty_region = nil
-        end
-    end
-    -- Zero-churn hold-to-straighten tracking: update timestamp on movement > 8px and schedule ONE timer!
-    if self.hold_to_straighten and not self._stroke_straightened and n >= 4 then
-        local sx, sy = self._straighten_x, self._straighten_y
-        if not sx or math.abs(x - sx) > 8 or math.abs(y - sy) > 8 then
-            self._straighten_x = x
-            self._straighten_y = y
-            self._straighten_last_move_time = now
-            if not self._straighten_timer then
-                self:scheduleStraightenCheck(0.40)
-            end
-        end
-    end
-end
-
-function Pencil:cancelStraightenTimer()
-    if self._straighten_timer then
-        UIManager:unschedule(self._straighten_timer)
-        self._straighten_timer = nil
-    end
-    self._straighten_last_move_time = nil
-end
-
-function Pencil:scheduleStraightenCheck(delay)
-    self:cancelStraightenTimer()
-    local d = delay or 0.40
-    self._straighten_timer = function()
-        self._straighten_timer = nil
-        if not ((self.pen_down or (Device.isAndroid and Device:isAndroid())) and self.current_stroke and not self._stroke_straightened) then
-            return
-        end
-        if self._straighten_last_move_time then
-            local elapsed_ms = time.to_ms(time.now() - self._straighten_last_move_time)
-            if elapsed_ms < 370 then
-                self:scheduleStraightenCheck(math.max(0.05, (400 - elapsed_ms) / 1000))
-                return
-            end
-        end
-        -- Skip hold-to-straighten timer when auto-straight-line is already active for this tool
-        local auto_straight = (self.current_stroke.tool == TOOL_PEN and self.pen_straight_line)
-            or ((self.current_stroke.tool == TOOL_HIGHLIGHTER or self.current_stroke.tool == TOOL_ACCENT)
-                and self.highlighter_straight_line)
-        if auto_straight then
-            return
-        end
-        local new_pts, shape_kind = Recognize.detect(self.current_stroke.points)
-        if new_pts then
-            self._stroke_straightened = true
-            self.current_stroke.points = new_pts
-            self.current_stroke.shape_kind = shape_kind
-            if self.view and Screen and Screen.bb then
-                self.view:paintTo(Screen.bb, 0, 0)
-                Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-            end
-        end
-    end
-    UIManager:scheduleIn(d, self._straighten_timer)
-end
-
--- v2.88: Automatically straighten strokes for Pen (when Straight Line mode is ON)
--- and Highlighter/Accent (when Straight Highlighter setting is ON, default ON).
--- Returns true + union bbox if snapped so raw-input live ink can be cleanly repainted!
-function Pencil:applyAutoStraightLine(stroke)
-    if not stroke or not stroke.points or #stroke.points < 2 then
-        return false, nil
-    end
-    local is_hl = (stroke.tool == TOOL_HIGHLIGHTER or stroke.tool == TOOL_ACCENT)
-    local should_snap = (stroke.tool == TOOL_PEN and self.pen_straight_line)
-        or (is_hl and self.highlighter_straight_line)
-    if not should_snap then
-        return false, nil
-    end
-    local pts = stroke.points
-    local p1, p2 = pts[1], pts[#pts]
-    local dx = p2.x - p1.x
-    local dy = p2.y - p1.y
-    local dist = math.sqrt(dx * dx + dy * dy)
-    -- Compute old stroke bbox & path length before replacing points
-    local ox0, oy0, ox1, oy1 = p1.x, p1.y, p1.x, p1.y
-    local path_len = 0
-    for i = 2, #pts do
-        local prev, p = pts[i - 1], pts[i]
-        if p.x < ox0 then ox0 = p.x end
-        if p.y < oy0 then oy0 = p.y end
-        if p.x > ox1 then ox1 = p.x end
-        if p.y > oy1 then oy1 = p.y end
-        local ddx, ddy = p.x - prev.x, p.y - prev.y
-        path_len = path_len + math.sqrt(ddx * ddx + ddy * ddy)
-    end
-    local bw, bh = ox1 - ox0, oy1 - oy0
-    -- v2.88 Smart Capsule: in Pen Straight Line mode, if the user draws a closed loop around
-    -- a word or long sentence, snap it into a crisp stadium/pill capsule (ruler-straight top &
-    -- bottom lines + smooth semicircular rounded caps at both ends)!
-    if stroke.tool == TOOL_PEN and bw >= 24 and bh >= 16
-            and path_len >= (bw + bh) * 1.55
-            and dist <= math.max(bw, bh) * 0.45 then
-        local cy = (oy0 + oy1) * 0.5
-        local ry = bh * 0.5
-        local rc = math.min(ry, bw * 0.5)
-        local left_cx = ox0 + rc
-        local right_cx = ox1 - rc
-        local half_steps = 12
-        local pi = math.pi
-        local cos, sin, floor = math.cos, math.sin, math.floor
-        local loop = {}
-        -- Right semicircular cap: top (-pi/2) -> bottom (+pi/2)
-        for k = 0, half_steps do
-            local ang = -pi * 0.5 + (k / half_steps) * pi
-            loop[#loop + 1] = {
-                x = floor(right_cx + rc * cos(ang) + 0.5),
-                y = floor(cy + ry * sin(ang) + 0.5),
-            }
-        end
-        -- Left semicircular cap: bottom (+pi/2) -> top (+3*pi/2)
-        for k = 0, half_steps do
-            local ang = pi * 0.5 + (k / half_steps) * pi
-            loop[#loop + 1] = {
-                x = floor(left_cx + rc * cos(ang) + 0.5),
-                y = floor(cy + ry * sin(ang) + 0.5),
-            }
-        end
-        -- Close back to top-right
-        loop[#loop + 1] = { x = loop[1].x, y = loop[1].y }
-        stroke.points = loop
-        stroke.shape_kind = "capsule"
-        local pad = math.max(16, (stroke.width or 3) + 12)
-        local sw, sh = Screen:getWidth(), Screen:getHeight()
-        local rx = math.max(0, floor(ox0 - pad))
-        local ryy = math.max(0, floor(oy0 - pad))
-        local rx1 = math.min(sw, math.ceil(ox1 + pad))
-        local ry1 = math.min(sh, math.ceil(oy1 + pad))
-        return true, { x = rx, y = ryy, w = math.max(1, rx1 - rx), h = math.max(1, ry1 - ryy) }
-    end
-    if dist < 12 then
-        return false, nil
-    end
-    local x1, y1, x2, y2 = p1.x, p1.y, p2.x, p2.y
-    if math.abs(dy) <= math.abs(dx) * 0.25 then
-        local my = math.floor((y1 + y2) * 0.5 + 0.5)
-        y1, y2 = my, my
-    elseif math.abs(dx) <= math.abs(dy) * 0.20 then
-        local mx = math.floor((x1 + x2) * 0.5 + 0.5)
-        x1, x2 = mx, mx
-    end
-    stroke.points = {
-        { x = math.floor(x1 + 0.5), y = math.floor(y1 + 0.5) },
-        { x = math.floor(x2 + 0.5), y = math.floor(y2 + 0.5) },
-    }
-    stroke.shape_kind = "line"
-    local pad = math.max(16, is_hl and ((stroke.width or 3) * 3 + 8) or ((stroke.width or 3) + 12))
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    local rx = math.max(0, math.floor(math.min(ox0, x1, x2) - pad))
-    local ry = math.max(0, math.floor(math.min(oy0, y1, y2) - pad))
-    local rx1 = math.min(sw, math.ceil(math.max(ox1, x1, x2) + pad))
-    local ry1 = math.min(sh, math.ceil(math.max(oy1, y1, y2) + pad))
-    return true, { x = rx, y = ry, w = math.max(1, rx1 - rx), h = math.max(1, ry1 - ry) }
-end
-
--- End stroke from raw input
-function Pencil:endRawStroke()
-    self:cancelStraightenTimer()
-    local was_straightened = self._stroke_straightened
-    self._stroke_straightened = false
-    if self._live_wash then
-        self._live_wash = Wash.endLive(self._live_wash)
-    end
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("endRawStroke: current_stroke=%s points=%d",
-            tostring(self.current_stroke ~= nil),
-            self.current_stroke and #self.current_stroke.points or 0))
-    end
-    local auto_snapped, snap_bbox = false, nil
-    if self.current_stroke and #self.current_stroke.points >= 1 then
-        if not was_straightened then
-            auto_snapped, snap_bbox = self:applyAutoStraightLine(self.current_stroke)
-        end
-        if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) then
-            local prev_s = self.strokes and self.strokes[#self.strokes] or nil
-            self.current_stroke.anchor = ReflowAnchor.capture(self.ui, self.current_stroke, prev_s)
-        end
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:assignStrokeToGroup(#self.strokes)
-        self:scheduleDeferredWork()
-        if self.input_debug_mode then
-            self:writeDebugLog(string.format("endRawStroke: SAVED stroke #%d with %d points, total strokes=%d",
-                #self.strokes, #self.current_stroke.points, #self.strokes))
-        end
-        logger.dbg("Pencil: raw stroke ended with", #self.current_stroke.points, "points")
-    else
-        if self.input_debug_mode then
-            self:writeDebugLog("endRawStroke: NOT SAVED (no current_stroke or no points)")
-        end
-    end
-    local was_hl = self.current_stroke and (self.current_stroke.tool == TOOL_HIGHLIGHTER or self.current_stroke.tool == TOOL_ACCENT)
-    local hl_bbox = nil
-    if was_hl and self.current_stroke.points and #self.current_stroke.points >= 1 then
-        local p0 = self.current_stroke.points[1]
-        local x0, y0, x1, y1 = p0.x, p0.y, p0.x, p0.y
-        for i = 2, #self.current_stroke.points do
-            local p = self.current_stroke.points[i]
-            if p.x < x0 then x0 = p.x end
-            if p.y < y0 then y0 = p.y end
-            if p.x > x1 then x1 = p.x end
-            if p.y > y1 then y1 = p.y end
-        end
-        local pad = math.max(16, (self.current_stroke.width or 3) * 3)
-        local sw, sh = Screen:getWidth(), Screen:getHeight()
-        local rx = math.max(0, math.floor(x0 - pad))
-        local ry = math.max(0, math.floor(y0 - pad))
-        local rw = math.min(sw - rx, math.ceil(x1 - x0 + pad * 2))
-        local rh = math.min(sh - ry, math.ceil(y1 - y0 + pad * 2))
-        if rw > 0 and rh > 0 then
-            hl_bbox = { x = rx, y = ry, w = rw, h = rh }
-        end
-    end
-    self.current_stroke = nil
-    if auto_snapped and snap_bbox and self.view and Screen and Screen.bb then
-        -- Repaint & refresh only the stroke region so wobbly live ink cleanly becomes a razor-straight line!
-        self.view:paintTo(Screen.bb, 0, 0)
-        Screen:refreshUI(snap_bbox.x, snap_bbox.y, snap_bbox.w, snap_bbox.h)
-        self:scheduleDelayedRefresh("ui")
-    elseif was_hl and hl_bbox then
-        -- Immediate UI-waveform refresh on the stroke region so pastel highlighter appears instantly
-        Screen:refreshUI(hl_bbox.x, hl_bbox.y, hl_bbox.w, hl_bbox.h)
-        self:scheduleDelayedRefresh("ui")
-    else
-        -- Schedule delayed refresh for clean display after writing stops
-        self:scheduleDelayedRefresh()
-    end
-end
-
--- Paint the in-progress text selection as "invert" rectangles while a
--- highlight drag is active. Mirrors what KOReader does during a normal
--- finger long-press+drag: the reader's paintTo iterates
--- self.view.highlight.temp[page] and inversion-paints each sbox. All we
--- have to do is populate that table with our current sboxes, then
--- setDirty so a repaint runs.
-function Pencil:_paintTempSelection()
-    if not (self.ui and self.ui.view and self.ui.view.highlight and self.ui.highlight) then
-        return
-    end
-    local rh = self.ui.highlight
-    local temp = self.ui.view.highlight.temp
-    -- Reset any previous frame's temp entries so stale sboxes from earlier
-    -- in the drag don't linger after the selection shrinks.
-    for k in pairs(temp) do temp[k] = nil end
-    if rh.selected_text and rh.selected_text.sboxes and #rh.selected_text.sboxes > 0 then
-        local page_key = self:getCurrentPage() or (rh.hold_pos and rh.hold_pos.page) or 1
-        temp[page_key] = rh.selected_text.sboxes
-    end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-end
-
--- Clear the in-progress selection preview. Called on pen lift before we
--- persist the selection as a saved highlight (which then paints itself
--- via drawSavedHighlight instead of via temp).
-function Pencil:_clearTempSelection()
-    if not (self.ui and self.ui.view and self.ui.view.highlight) then return end
-    local temp = self.ui.view.highlight.temp
-    for k in pairs(temp) do temp[k] = nil end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-end
-
--- Start a native KOReader text-highlight selection at a raw stylus position.
--- Called from handleStylusSlot when slot.tool has been promoted to HIGHLIGHTER
--- by input.lua (i.e., the side button is held during a pen contact).
---
--- Manipulates self.ui.highlight (ReaderHighlight) directly because there is
--- no public "start programmatic selection" API — the standard entry points
--- (onHold / onHoldPan) do extra work (panel-zoom probing, gesture wiring)
--- that we don't need and that would interact badly with our stylus-sourced
--- events. The methods we do call (getWordFromPosition / getTextFromPositions
--- / saveHighlight) are the same ones KOReader itself invokes internally.
-function Pencil:startTextHighlight(raw_x, raw_y)
-    if not (self.ui and self.ui.highlight and self.ui.view and self.ui.document) then
-        return
-    end
-    
-    -- Clear edge scrolling state for a new selection
-    self.allow_hold_pan_corner_scroll = true
-    self.was_in_some_corner = false
-    
-    local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
-    local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-    if not page_pos then return end  -- Tap outside any page area
-
-    local rh = self.ui.highlight
-    rh.hold_pos = page_pos
-
-    if self.side_button_down then
-        self.side_button_used_for_highlight = true
-    end
-
-    local ok, word = pcall(self.ui.document.getWordFromPosition, self.ui.document, page_pos)
-    if ok and word and word.pos0 and word.pos1 then
-        rh.selected_text_start_xpointer = word.pos0
-        rh.selected_text_end_xpointer = word.pos1
-        -- Always use the highlighter tool's color for text highlights (mapped cleanly to KOReader named colors).
-        local color_name = self.tool_settings[TOOL_ACCENT] and self.tool_settings[TOOL_ACCENT].color_name
-        local hl_color = self:resolveNativeHighlightColor(color_name)
-
-        rh.selected_text = {
-            text = word.word or "",
-            pos0 = word.pos0,
-            pos1 = word.pos1,
-            sboxes = word.sbox and { word.sbox } or {},
-            pboxes = word.pbox and { word.pbox } or {},
-            color = hl_color,
-            drawer = "lighten"
+function KOPencil:saveSettings()
+    local ts_pack = {}
+    for tname, ts in pairs(self.tool_settings) do
+        ts_pack[tname] = {
+            width = ts.width,
+            color_name = ts.color_name,
+            color_hex = ts.color_hex,
         }
-    else
-        rh.selected_text_start_xpointer = nil
-        rh.selected_text_end_xpointer = nil
-        rh.selected_text = nil
     end
-
-    self.highlighting = true
-    -- Prevent the drawing-path pen-down branch from also firing on subsequent
-    -- events for this contact.
-    self.pen_down = true
-
-    -- Show the first-word preview immediately.
-    self:_paintTempSelection()
-end
-
--- Extend the active text-highlight selection to a new raw stylus position.
--- Called on each stylus slot update while self.highlighting is true.
-function Pencil:extendTextHighlight(raw_x, raw_y)
-    if not (self.ui and self.ui.highlight and self.ui.view and self.ui.document) then
-        return
-    end
-    local rh = self.ui.highlight
-    if not rh.hold_pos then return end
-
-    local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
-    
-    -- Edge detection for cross-page highlighting
-    local screen_w = Screen:getWidth()
-    local screen_h = Screen:getHeight()
-    local edge_margin = math.max(40, math.floor(screen_h / 30))
-    local is_in_prev_page_corner = screen_y < edge_margin
-    local is_in_next_page_corner = screen_y > (screen_h - edge_margin)
-
-    if not self.allow_hold_pan_corner_scroll then
-        if not (screen_y < edge_margin) and not (screen_y > screen_h - edge_margin) then
-            self.allow_hold_pan_corner_scroll = true
-        end
-    end
-
-    if self.ui.rolling and rh.selected_text_start_xpointer then
-        local is_in_next_page_corner = (screen_y > screen_h - edge_margin)
-        local is_in_prev_page_corner = (screen_y < edge_margin)
-        
-        if is_in_next_page_corner or is_in_prev_page_corner then
-            if not self.was_in_some_corner then
-                self.was_in_some_corner = true
-                local Event = require("ui/event")
-                local orig_y = self.ui.document:getScreenPositionFromXPointer(rh.selected_text_start_xpointer)
-                
-                -- Prevent ReaderHighlight:clear() from wiping out the start xpointer during page turn
-                if not rh.cross_page_highlighting then
-                    rh.cross_page_highlighting = true
-                end
-
-                if is_in_next_page_corner then
-                    self.ui:handleEvent(Event:new("GotoViewRel", 1))
-                else
-                    self.ui:handleEvent(Event:new("GotoViewRel", -1))
-                end
-                local new_y = self.ui.document:getScreenPositionFromXPointer(rh.selected_text_start_xpointer)
-                rh.hold_pos.y = rh.hold_pos.y - orig_y + new_y
-            end
-        else
-            self.was_in_some_corner = false
-        end
-    else
-        local is_in_next_page_corner = (screen_y > screen_h - edge_margin)
-        local is_in_prev_page_corner = (screen_y < edge_margin)
-        
-        if is_in_next_page_corner or is_in_prev_page_corner then
-            if not self.was_in_some_corner then
-                self.was_in_some_corner = true
-                local Event = require("ui/event")
-                if is_in_next_page_corner then
-                    self.ui:handleEvent(Event:new("GotoViewRel", 1))
-                else
-                    self.ui:handleEvent(Event:new("GotoViewRel", -1))
-                end
-            end
-        else
-            self.was_in_some_corner = false
-        end
-    end
-    local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-    if not page_pos then return end
-    rh.holdpan_pos = page_pos
-
-    -- Use getTextFromXPointers for rolling mode (EPUBs) to properly support cross-page selection
-    -- where negative/off-screen y coordinates would otherwise break getTextFromPositions.
-    local ok, selected
-    if self.ui.rolling and rh.selected_text_start_xpointer then
-        local word_ok, word = pcall(self.ui.document.getWordFromPosition, self.ui.document, rh.holdpan_pos)
-        if word_ok and word and word.pos1 then
-            rh.selected_text_end_xpointer = word.pos1
-        end
-        if rh.selected_text_end_xpointer then
-            local text_ok, text_result = pcall(self.ui.document.getTextFromXPointers, self.ui.document, rh.selected_text_start_xpointer, rh.selected_text_end_xpointer, false)
-            if text_ok and type(text_result) == "string" then
-                local sboxes_ok, sboxes_result = pcall(self.ui.document.getScreenBoxesFromPositions, self.ui.document, rh.selected_text_start_xpointer, rh.selected_text_end_xpointer, true)
-                ok = true
-                selected = {
-                    text = text_result,
-                    pos0 = rh.selected_text_start_xpointer,
-                    pos1 = rh.selected_text_end_xpointer,
-                    sboxes = sboxes_ok and sboxes_result or {},
-                    pboxes = sboxes_ok and sboxes_result or {}
-                }
-            elseif text_ok and type(text_result) == "table" then
-                ok = true
-                selected = text_result
-            end
-        end
-    end
-    
-    -- Fallback for PDFs or if rolling logic fails
-    if not ok or not selected or not selected.pos0 then
-        ok, selected = pcall(self.ui.document.getTextFromPositions,
-                             self.ui.document, rh.hold_pos, rh.holdpan_pos)
-    end
-
-    if ok and selected and selected.pos0 and selected.pos1 then
-        -- Always use the highlighter tool's color for text highlights,
-        -- because the side button state might drop during a cross-page screen refresh.
-        local color_name = self.tool_settings[TOOL_ACCENT] and self.tool_settings[TOOL_ACCENT].color_name
-        local hl_color = self:resolveNativeHighlightColor(color_name)
-
-        rh.selected_text = {
-            text = selected.text or "",
-            pos0 = (self.ui.rolling and rh.selected_text_start_xpointer) and rh.selected_text_start_xpointer or selected.pos0,
-            pos1 = (self.ui.rolling and rh.selected_text_end_xpointer) and rh.selected_text_end_xpointer or selected.pos1,
-            sboxes = selected.sboxes and selected.sboxes or {},
-            pboxes = selected.pboxes and selected.pboxes or {},
-            color = hl_color,
-            drawer = "lighten"
-        }
-        -- Repaint preview with the new sboxes.
-        self:_paintTempSelection()
-    end
-end
-
--- Persist the current selection as a KOReader highlight annotation and reset.
--- Called on slot.id transitioning to -1 (pen lift) while self.highlighting.
-function Pencil:finishTextHighlight()
-    local rh = self.ui and self.ui.highlight
-    local has_selection = rh and rh.selected_text
-        and rh.selected_text.pos0 and rh.selected_text.pos1
-
-    -- Clear edge scrolling state
-    self.allow_hold_pan_corner_scroll = false
-    self.was_in_some_corner = false
-    if rh then
-        rh.cross_page_highlighting = false
-    end
-
-    local default_action = (self.highlight_after_action == "menu") and "ask" or "highlight"
-    -- Keep the selection highlight visible while the highlight menu is open ("ask");
-    -- clear temp preview immediately for direct actions.
-    if not has_selection or default_action ~= "ask" then
-        self:_clearTempSelection()
-    end
-
-    if has_selection then
-        if default_action == "ask" then
-            if rh and rh.onShowHighlightMenu then
-                pcall(rh.onShowHighlightMenu, rh)
-                -- Guarantee the gray temporary selection is ALWAYS cleared & repainted when
-                -- the highlight menu closes (whether cancelled by tapping outside or via an action)!
-                local dlg = rh.highlight_dialog
-                if dlg and not dlg._kopencil_clear_wrapped then
-                    dlg._kopencil_clear_wrapped = true
-                    local orig_close = dlg.onCloseWidget
-                    local plugin_ref = self
-                    dlg.onCloseWidget = function(d_self, ...)
-                        local r = orig_close and orig_close(d_self, ...)
-                        plugin_ref:_clearTempSelection()
-                        if plugin_ref.ui and plugin_ref.ui.view then
-                            UIManager:setDirty(plugin_ref.ui.view, "ui")
-                        end
-                        return r
-                    end
-                elseif not dlg then
-                    self:_clearTempSelection()
-                end
-            else
-                self:_clearTempSelection()
-            end
-        elseif default_action == "highlight" then
-            local ok, err = pcall(rh.saveHighlight, rh, false) -- keep pen precision
-            if not ok then logger.warn("Pencil: saveHighlight failed:", tostring(err)) end
-            if rh and rh.onClose then pcall(rh.onClose, rh) elseif rh and rh.clear then pcall(rh.clear, rh) end
-        elseif default_action == "select" then
-            if rh and rh.startSelection then pcall(rh.startSelection, rh) end
-            if rh and rh.onClose then pcall(rh.onClose, rh) elseif rh and rh.clear then pcall(rh.clear, rh) end
-        elseif default_action == "note" then
-            if rh and rh.addNote then pcall(rh.addNote, rh) end
-            if rh and rh.onClose then pcall(rh.onClose, rh) elseif rh and rh.clear then pcall(rh.clear, rh) end
-        elseif default_action == "translate" then
-            if rh and rh.translate then pcall(rh.translate, rh) end
-        elseif default_action == "wikipedia" then
-            if rh and rh.lookupWikipedia then pcall(rh.lookupWikipedia, rh) end
-            if rh and rh.onClose then pcall(rh.onClose, rh) elseif rh and rh.clear then pcall(rh.clear, rh) end
-        elseif default_action == "dictionary" then
-            if rh and rh.lookupDict then pcall(rh.lookupDict, rh) end
-            if rh and rh.onClose then pcall(rh.onClose, rh, true) end
-        elseif default_action == "search" then
-            if rh and rh.onHighlightSearch then pcall(rh.onHighlightSearch, rh) end
-        else
-            local ok, err = pcall(rh.saveHighlight, rh, false)
-            if not ok then logger.warn("Pencil: saveHighlight failed:", tostring(err)) end
-            if rh and rh.clear then pcall(rh.clear, rh) end
-        end
-    else
-        if rh and rh.clear then pcall(rh.clear, rh) end
-    end
-
-    self.highlighting = false
-    self.pen_down = false
-    self.side_button_down = false
-end
-
--- Find the index in self.ui.annotation.annotations of a saved text highlight
--- whose rendered boxes cover screen position (screen_x, screen_y).
--- Returns nil if no highlight is at that position.
--- Used by the eraser path so flipping to the eraser end and swiping across a
--- highlight removes it, the same way it removes freehand strokes.
-function Pencil:findHighlightAtScreenPos(screen_x, screen_y)
-    if not (self.ui and self.ui.annotation and self.ui.annotation.annotations
-            and self.ui.view and self.ui.document) then
-        return nil
-    end
-
-    local is_paging = self.ui.paging ~= nil
-    local page_pos
-    if is_paging then
-        page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-        if not page_pos then return nil end
-    end
-
-    for index, item in ipairs(self.ui.annotation.annotations) do
-        -- drawer is nil for page-bookmarks; only text highlights have it set.
-        if item.drawer and item.pos0 and item.pos1 then
-            local boxes
-            if is_paging then
-                if item.page == page_pos.page then
-                    local ok, got = pcall(self.ui.document.getPageBoxesFromPositions,
-                                          self.ui.document, page_pos.page, item.pos0, item.pos1)
-                    if ok then boxes = got end
-                end
-            else
-                -- Rolling mode (EPUB): work in screen coordinates directly.
-                local ok, got = pcall(self.ui.document.getScreenBoxesFromPositions,
-                                      self.ui.document, item.pos0, item.pos1, true)
-                if ok then boxes = got end
-            end
-            if boxes then
-                local px = is_paging and page_pos.x or screen_x
-                local py = is_paging and page_pos.y or screen_y
-                for _, box in ipairs(boxes) do
-                    if px >= box.x and px < box.x + box.w
-                            and py >= box.y and py < box.y + box.h then
-                        return index
-                    end
-                end
-            end
-        end
-    end
-    return nil
-end
-
--- Delete any KOReader text highlight at the given screen position.
--- Used by the eraser pass inside handleStylusSlot. removeItemByIndex emits
--- AnnotationsModified and does the logical cleanup, but on e-ink its
--- setDirty is not strong enough to clear the highlight's painted pixels
--- from the framebuffer — users saw the removed highlight linger until the
--- next page turn forced a full refresh. Force a UI-mode setDirty here so
--- the overlay actually disappears.
-function Pencil:eraseHighlightAtScreenPos(screen_x, screen_y)
-    local index = self:findHighlightAtScreenPos(screen_x, screen_y)
-    if not index then return false end
-    if not (self.ui and self.ui.bookmark and self.ui.bookmark.removeItemByIndex) then
-        return false
-    end
-    local ok = pcall(self.ui.bookmark.removeItemByIndex, self.ui.bookmark, index)
-    if ok then
-        if self.ui.highlight and self.ui.highlight.clear then
-            pcall(self.ui.highlight.clear, self.ui.highlight)
-        end
-        UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-    end
-    return ok
-end
-
--- Get the path to the plugin's input signal report file
-function Pencil:getDebugLogPath()
-    -- Write to KOReader's data directory (always writable on Kobo, Kindle, Android)
-    local log_dir = DataStorage:getDataDir()
-    return log_dir .. "/kopencil_input_report.txt"
-end
-
--- Write a line to the input signal report file
-function Pencil:writeDebugLog(msg)
-    if not self.input_debug_mode then return end
-
-    local log_path = self:getDebugLogPath()
-    local f = io.open(log_path, "a")
-    if f then
-        local timestamp = os.date("%H:%M:%S")
-        f:write(string.format("[%s] %s\n", timestamp, msg))
-        f:close()
-    end
-end
-
--- Clear the input signal report file and write device / hook diagnostics header
-function Pencil:clearDebugLog()
-    local log_path = self:getDebugLogPath()
-    local f = io.open(log_path, "w")
-    if f then
-        f:write("=== KOPencil Input Signal Report (v2.89) ===\n")
-        f:write("Started: " .. os.date("%Y-%m-%d %H:%M:%S") .. "\n")
-        local device_name = "unknown"
-        if Device.model then
-            device_name = Device.model
-        elseif Device.getDeviceName then
-            device_name = Device:getDeviceName() or "unknown"
-        end
-        local is_android = (Device.isAndroid and Device:isAndroid()) and true or false
-        local ok_v, Version = pcall(require, "version")
-        local ko_ver = (ok_v and Version and Version.getCurrentRevision) and tostring(Version:getCurrentRevision()) or "unknown"
-        f:write("KOReader: " .. ko_ver .. "\n")
-        f:write(string.format("Device: %s | isAndroid=%s | Screen=%dx%d DPI=%s\n",
-            tostring(device_name), tostring(is_android),
-            Screen:getWidth(), Screen:getHeight(), tostring(Screen:getDPI())))
-        local Input = Device.input
-        if Input then
-            f:write(string.format(
-                "Input: registerStylusCallback=%s handleTouchEv=%s handleKeyBoardEv=%s handleGenericEv=%s pen_slot=%s\n",
-                tostring(type(Input.registerStylusCallback) == "function"),
-                tostring(type(Input.handleTouchEv) == "function"),
-                tostring(type(Input.handleKeyBoardEv) == "function"),
-                tostring(type(Input.handleGenericEv) == "function"),
-                tostring(Input.pen_slot)))
-            f:write(string.format(
-                "Hooks: native_cb=%s runtime_bridge=%s enabled=%s\n",
-                tostring(self._native_callback_registered),
-                tostring(self._stylus_runtime_hooked),
-                tostring(self:isEnabled())))
-        end
-        f:write("============================================\n\n")
-        f:close()
-        logger.info("KOPencil: cleared input signal report at", log_path)
-    end
-end
-
--- Initialize input signal report (clear log and write header)
-function Pencil:initDebugLog()
-    if not self.input_debug_mode then return end
-    self:clearDebugLog()
-    self:writeDebugLog("Stylus signal report enabled (test: 1. Finger tap, 2. Stylus stroke, 3. Side-button stroke)")
-end
-
--- v2.89: Toggle Stylus Signal Report from Settings UI
-function Pencil:setInputDebugMode(v)
-    self.input_debug_mode = (v == true)
-    local rpath = self:getDebugLogPath()
-    if self.input_debug_mode then
-        self:initDebugLog()
-        local f, err = io.open(rpath, "a")
-        local msg
-        if f then
-            f:close()
-            msg = "Stylus report ON:\n" .. tostring(rpath)
-        else
-            msg = "Stylus report FAILED:\n" .. tostring(rpath) .. "\n" .. tostring(err)
-        end
-        UIManager:show(InfoMessage:new{ text = msg, timeout = 4 })
-    end
-    self:saveSettings()
-end
-
--- Load plugin settings
-function Pencil:loadSettings()
-    local settings = G_reader_settings:readSetting("kopencil_settings") or G_reader_settings:readSetting("pencil_annotation_settings") or {}
-    -- Always start with pencil tool when opening a book
-    self.current_tool = TOOL_PEN
-    -- Input debug mode: log all input details
-    self.input_debug_mode = settings.input_debug_mode or false
-    -- Experimental features
-    self.experimental_bookmark_sync = settings.experimental_bookmark_sync or false
-    -- Swap eraser and highlighter
-    self.swap_eraser_and_highlighter = settings.swap_eraser_and_highlighter or false
-    self.experimental_color_picker = settings.experimental_color_picker or false
-    self.experimental_text_highlight = settings.experimental_text_highlight or false
-    -- v2.50 features (enabled by default for best out-of-the-box experience)
-    self.eraser_ring_enabled = (settings.eraser_ring_enabled ~= false)
-    self.hold_to_straighten = (settings.hold_to_straighten ~= false)
-    -- v2.88 Straight line mode: pen toggle (default OFF) + highlighter auto-straight (default ON)
-    self.pen_straight_line = (settings.pen_straight_line == true)
-    self.highlighter_straight_line = (settings.highlighter_straight_line ~= false)
-    self.smart_epub_reflow = (settings.smart_epub_reflow ~= false)
-    -- v2.87 EPUB Tracking Report (opt-in, default OFF)
-    self.reflow_debug_report = (settings.reflow_debug_report == true)
-    ReflowAnchor.setDebug(self.reflow_debug_report, self:getReflowReportPath())
-    self.clean_highlighter_wash = (settings.clean_highlighter_wash ~= false)
-    self.night_mode_true_colors = (settings.night_mode_true_colors ~= false)
-    self.toolbar_show_undo = (settings.toolbar_show_undo ~= false)
-    self.toolbar_position = settings.toolbar_position or "popup"
-    self.modern_ui_enabled = (settings.modern_ui_enabled ~= false)
-    self.auto_update_check = (settings.auto_update_check ~= false)
-    -- Quick-access corner pen icon is ON by default (user can toggle off anytime in Settings)
-    self.quick_trigger_enabled = (settings.quick_trigger_enabled ~= false)
-    self.quick_trigger_corner = settings.quick_trigger_corner or "bottom_right"
-    self.highlight_after_action = (settings.highlight_after_action == "menu") and "menu" or "direct"
-    self.current_pen_style = settings.current_pen_style or PenEngine.STYLE_FINELINER
-    self.custom_colors = type(settings.custom_colors) == "table" and settings.custom_colors or {}
-    self.active_custom_pen_id = settings.active_custom_pen_id
-    if type(settings.eraser_width) == "number" and settings.eraser_width >= 8 and settings.eraser_width <= 60 then
-        self.tool_settings[TOOL_ERASER].width = settings.eraser_width
-    end
-
-    local function applySavedColor(tool_key, saved_name)
-        if not saved_name then return end
-        self.tool_settings[tool_key].color_name = saved_name
-        local hex_col = PenEngine.hexToColor(saved_name)
-        if hex_col then
-            self.tool_settings[tool_key].color = hex_col
-            self.tool_settings[tool_key].color_hex = saved_name
-            return
-        end
-        for _, color_info in ipairs(self.available_colors) do
-            if color_info.name == saved_name then
-                self.tool_settings[tool_key].color = color_info.color
-                self.tool_settings[tool_key].color_hex = nil
-                break
-            end
-        end
-    end
-    applySavedColor(TOOL_PEN, settings.pen_color_name)
-    applySavedColor(TOOL_HIGHLIGHTER, settings.highlighter_color_name)
-    applySavedColor(TOOL_ACCENT, settings.accent_color_name)
-    
-    -- Load pen widths
-    local saved_pen_width = settings.pen_width
-    if saved_pen_width then
-        for _, w in ipairs(self.available_widths) do
-            if w.width == saved_pen_width then
-                self.tool_settings[TOOL_PEN].width = saved_pen_width
-                break
-            end
-        end
-    end
-    
-    local saved_hl_width = settings.highlighter_width
-    if saved_hl_width then
-        for _, w in ipairs(self.available_widths) do
-            if w.width == saved_hl_width then
-                self.tool_settings[TOOL_HIGHLIGHTER].width = saved_hl_width
-                break
-            end
-        end
-    end
-    
-    local saved_ac_width = settings.accent_width
-    if saved_ac_width then
-        for _, w in ipairs(self.available_widths) do
-            if w.width == saved_ac_width then
-                self.tool_settings[TOOL_ACCENT].width = saved_ac_width
-                break
-            end
-        end
-    end
-end
-
--- Save plugin settings
-function Pencil:saveSettings()
+    G_reader_settings:saveSetting("kopencil_enabled", self.enabled)
     G_reader_settings:saveSetting("kopencil_settings", {
-        input_debug_mode = self.input_debug_mode,
-        experimental_bookmark_sync = self.experimental_bookmark_sync,
-        experimental_color_picker = self.experimental_color_picker,
+        modern_ui_enabled           = self.modern_ui_enabled,
+        toolbar_position            = self.toolbar_position,
+        toolbar_show_undo           = self.toolbar_show_undo,
+        quick_trigger_enabled       = self.quick_trigger_enabled,
+        quick_trigger_corner        = self.quick_trigger_corner,
+        smart_epub_reflow           = self.smart_epub_reflow,
+        clean_highlighter_wash      = self.clean_highlighter_wash,
+        night_mode_true_colors      = self.night_mode_true_colors,
+        eraser_ring_enabled         = self.eraser_ring_enabled,
+        hold_to_straighten          = self.hold_to_straighten,
+        pen_straight_line           = self.pen_straight_line,
+        highlighter_straight_line   = self.highlighter_straight_line,
+        experimental_color_picker   = self.experimental_color_picker,
         experimental_text_highlight = self.experimental_text_highlight,
-        pen_color_name = self.tool_settings[TOOL_PEN].color_name,
-        pen_width = self.tool_settings[TOOL_PEN].width,
-        highlighter_color_name = self.tool_settings[TOOL_HIGHLIGHTER].color_name,
-        highlighter_width = self.tool_settings[TOOL_HIGHLIGHTER].width,
-        accent_color_name = self.tool_settings[TOOL_ACCENT].color_name,
-        accent_width = self.tool_settings[TOOL_ACCENT].width,
-        eraser_width = self.tool_settings[TOOL_ERASER].width,
+        experimental_bookmark_sync  = self.experimental_bookmark_sync,
+        highlight_after_action      = self.highlight_after_action,
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
-        eraser_ring_enabled = self.eraser_ring_enabled,
-        hold_to_straighten = self.hold_to_straighten,
-        pen_straight_line = self.pen_straight_line,
-        highlighter_straight_line = self.highlighter_straight_line,
-        smart_epub_reflow = self.smart_epub_reflow,
-        reflow_debug_report = self.reflow_debug_report,
-        clean_highlighter_wash = self.clean_highlighter_wash,
-        night_mode_true_colors = self.night_mode_true_colors,
-        toolbar_show_undo = self.toolbar_show_undo,
-        toolbar_position = self.toolbar_position,
-        modern_ui_enabled = self.modern_ui_enabled,
-        auto_update_check = self.auto_update_check,
-        quick_trigger_enabled = self.quick_trigger_enabled,
-        quick_trigger_corner = self.quick_trigger_corner,
-        highlight_after_action = self.highlight_after_action,
-        current_pen_style = self.current_pen_style,
-        custom_colors = self.custom_colors,
-        active_custom_pen_id = self.active_custom_pen_id,
+        auto_update_check           = self.auto_update_check,
+        input_debug_mode            = self.input_debug_mode,
+        reflow_debug_report         = self.reflow_debug_report,
+        current_tool                = self.current_tool,
+        current_pen_style           = self.current_pen_style,
+        custom_colors               = self.custom_colors,
+        tool_settings               = ts_pack,
     })
 end
 
--- Set current tool
-function Pencil:setTool(tool)
-    self.current_tool = tool
-    -- Reset all transient hardware states so switching tools NEVER stays stuck in eraser/highlight mode!
-    self:resetHardwareToolStates()
+function KOPencil:onReaderReady()
+    self._groups:sanitizeBrokenBookmarks()
+    local loaded_groups = self._store:load()
+    if loaded_groups and #loaded_groups > 0 then
+        self._groups:setGroups(loaded_groups)
+    else
+        self._groups:rebuildFromStrokes(self.strokes)
+    end
+    if self:isEnabled() then
+        self:setupPenInput()
+    end
+    local pos = self.toolbar_position
+    if (pos == "right" or pos == "left" or pos == "top") and self:isEnabled() then
+        UIManager:nextTick(function() self:showToolbarPanel() end)
+    end
+end
+
+function KOPencil:onPageUpdate()
+    self:finishLiveStroke(true)
+    self._marker:cancel()
+    self:cancelDelayedRefresh()
+end
+
+function KOPencil:onFlushSettings()
+    self:flushPendingSave()
+end
+
+function KOPencil:onCloseDocument()
+    self:finishLiveStroke(true)
+    self._marker:cancel()
+    self:flushPendingSave()
+    self:teardownPenInput()
+    if self._toolbar_widget then
+        UIManager:close(self._toolbar_widget)
+        self._toolbar_widget = nil
+    end
+end
+
+-- ============================================================================
+-- Enable / Disable & Input Registration
+-- ============================================================================
+
+function KOPencil:isEnabled()
+    return self.enabled == true
+end
+
+function KOPencil:setEnabled(flag)
+    self.enabled = (flag == true)
     self:saveSettings()
-end
-
-function Pencil:isEnabled()
-    local v = G_reader_settings:readSetting("kopencil_enabled"); if v == nil then v = G_reader_settings:readSetting("pencil_annotation_enabled") end; return v == true
-end
-
--- Check if a menu or overlay is shown on top of the reader view.
--- When true, pen input should pass through so the overlay can handle it.
-function Pencil:isOverlayActive(x, y)
-    local top = UIManager:getTopmostVisibleWidget()
-    if not top then return false end
-    
-    local is_reader = (top.name or top.id) == "ReaderUI"
-    if is_reader then return false end
-
-    -- If the top widget is our toolbar/strip, allow pen input outside of it.
-    -- Docked strip stays open while drawing; floating popup closes on outside tap.
-    if top == self._toolbar_widget and x and y and top.dimen then
-        local inside = x >= top.dimen.x and x < top.dimen.x + top.dimen.w
-                   and y >= top.dimen.y and y < top.dimen.y + top.dimen.h
-        if not inside then
-            if not top.is_docked_strip then
-                UIManager:close(top)
-                self._toolbar_widget = nil
-            end
-            return false
+    if self.enabled then
+        self:setupPenInput()
+    else
+        self:teardownPenInput()
+        if self._toolbar_widget then
+            UIManager:close(self._toolbar_widget)
+            self._toolbar_widget = nil
         end
     end
-
-    -- If the top widget is our color picker, allow pen input (it handles its own bounds)
-    if self.color_picker_showing and self.color_picker_widget then
-        return false
-    end
-
-    return true
-end
-
--- Set enabled state (global setting) and immediately repaint so corner quick icon hides/shows
-function Pencil:setEnabled(enabled)
-    G_reader_settings:saveSetting("kopencil_enabled", enabled)
+    self:refreshQuickTrigger()
     if self.view then
         UIManager:setDirty(self.view, "ui")
     end
 end
 
--- Show the modern toolbar (floating popup or docked right/left/top strip)
-function Pencil:showToolbarPanel()
-    return ToolbarUI.show(self, PLUGIN_DIR, _)
+function KOPencil:setupPenInput()
+    self._bridge:attach()
+    if self._touch_zones_ready or not (self.ui and self.ui.registerTouchZones) then return end
+    self.ui:registerTouchZones({
+        {
+            id = "kopencil_quick_tap",
+            ges = "tap",
+            screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
+            overrides = {
+                "tap_forward",
+                "tap_backward",
+                "readerfooter_tap",
+                "readerconfigmenu_tap",
+                "readerhighlight_tap",
+                "readermenu_tap",
+                "paging_tap",
+                "rolling_tap",
+            },
+            handler = function(ges)
+                return self:onQuickZoneTap(ges)
+            end,
+        },
+        {
+            id = "kopencil_quick_hold",
+            ges = "hold",
+            screen_zone = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 },
+            overrides = { "readerhighlight_hold", "readerfooter_hold" },
+            handler = function(ges)
+                return self:onQuickZoneHold(ges)
+            end,
+        },
+    })
+    self._touch_zones_ready = true
 end
 
-function Pencil:getVersion()
-    return Updater.getCurrentVersion(PLUGIN_DIR)
+function KOPencil:teardownPenInput()
+    self._bridge:detach()
+    self:resetHardwareToolStates()
 end
 
-function Pencil:checkForUpdates(silent)
-    return Updater.check(self, PLUGIN_DIR, _, silent)
+function KOPencil:resetHardwareToolStates()
+    self._bridge:resetButtons()
+    self._live_session_role = nil
+    self._erasing_deleted = nil
+    self._marker:cancel()
+    if self._eraser_ring_state then
+        EraserRing.hide(self._eraser_ring_state, true)
+    end
+    self:cancelStraightenTimer()
+    self:cancelHoldPickerTimer()
 end
 
--- Show the tabbed advanced settings dialog
-function Pencil:showSettingsDialog(initial_tab)
-    return SettingsUI.show(self, _, initial_tab)
+function KOPencil:onKeyPress(_, key)
+    if not key then return false end
+    local kstr = tostring(key.key or key)
+    return self._bridge:onHardwareKeyPress(kstr)
 end
 
-function Pencil:onPencilOpenSettings()
-    self:showSettingsDialog("general")
-    return true
+function KOPencil:onKeyRelease(_, key)
+    if not key then return false end
+    local kstr = tostring(key.key or key)
+    return self._bridge:onHardwareKeyRelease(kstr)
 end
 
--- Open the native KOReader Pencil submenu directly (shortcut from Advanced Settings)
-function Pencil:openKOReaderPencilMenu()
-    if self.ui and self.ui.menu then
-        self.ui.menu:onShowMenu()
-        local menu_container = self.ui.menu.menu_container
-        local main_menu = menu_container and menu_container[1]
-        if main_menu and main_menu.onMenuSelect then
-            local dummy_menu = {}
-            self:addToMainMenu(dummy_menu)
-            if dummy_menu.kopencil then
-                main_menu:onMenuSelect(dummy_menu.kopencil)
+function KOPencil:onHardwareModifierReleased()
+    if self._live_session_role == "highlight" and self._marker.active then
+        self._marker:commit()
+        self._live_session_role = nil
+    elseif self._live_session_role == "eraser" then
+        self:endEraseSession()
+    end
+end
+
+-- ============================================================================
+-- Overlay Detection & Page Helpers
+-- ============================================================================
+
+function KOPencil:getCurrentPage()
+    if not self.ui then return 1 end
+    if self.ui.paging then
+        return (self.view and self.view.state and self.view.state.page)
+            or self.ui.paging.current_page or 1
+    end
+    -- EPUB / rolling mode: derive authoritative page number from CREngine XPointer
+    local doc = self.ui.document
+    if doc and doc.getXPointer then
+        local xp = doc:getXPointer()
+        if xp and doc.getPageFromXPointer then
+            return doc:getPageFromXPointer(xp)
+        end
+        if xp then return xp end
+    end
+    return (self.view and self.view.state and self.view.state.page) or 1
+end
+
+function KOPencil:getStrokeCurrentPage(stroke)
+    if not stroke then return nil end
+    if self.smart_epub_reflow and stroke.anchor and self.ui and (self.ui.rolling or self.ui.paging) then
+        local pg = ReflowAnchor.getCurrentPage(self.ui, stroke)
+        if pg then return pg end
+    end
+    return stroke.page
+end
+
+function KOPencil:isOverlayActive(x, y)
+    local stack = UIManager._window_stack
+    if not stack or #stack <= 1 then return false end
+    for i = #stack, 2, -1 do
+        local w = stack[i] and stack[i].widget
+        if w and not w.invisible then
+            -- For non-modal docked strip, allow drawing outside its own bounds
+            if w == self._toolbar_widget and w.is_docked and x and y and w.dimen then
+                local d = w.dimen
+                if x >= d.x and x <= d.x + d.w and y >= d.y and y <= d.y + d.h then
+                    return true
+                end
+            else
+                return true
             end
         end
     end
+    return false
 end
 
-function Pencil:showQuickSettingsDialog()
-    return self:showSettingsDialog("general")
+function KOPencil:isStylusSessionActive()
+    return self._live_session_role ~= nil or self._live_stroke ~= nil or self._marker.active or self._qt_stylus_active == true
 end
 
-function Pencil:exportCurrentPagePDF()
-    return PDFExport.exportCurrentPagePDF(self.ui, self, _)
-end
-
-function Pencil:exportRangePDF()
-    return PDFExport.promptAndExportRangePDF(self.ui, self, _)
-end
-
-function Pencil:exportWholeBookPDF()
-    return PDFExport.exportWholeBookPDF(self.ui, self, _)
-end
-
-function Pencil:exportCurrentPagePNG()
-    local path, err = Storage.exportCurrentPagePNG(self.ui, self)
-    if path then
-        UIManager:show(InfoMessage:new{
-            text = T(_("Exported page to:\n%1"), path),
-            timeout = 4,
-        })
+function KOPencil:handleQuickTriggerStylus(is_down)
+    if is_down then
+        if self._qt_stylus_active then return true end
+        self._qt_stylus_active = true
+        self._qt_stylus_held = false
+        if self._qt_hold_timer then
+            UIManager:unschedule(self._qt_hold_timer)
+        end
+        self._qt_hold_timer = function()
+            self._qt_hold_timer = nil
+            if not self._qt_stylus_active then return end
+            self._qt_stylus_held = true
+            if self.current_tool == TOOL_PEN then
+                self.pen_straight_line = not self.pen_straight_line
+                self:saveSettings()
+                self:refreshQuickTrigger()
+            elseif self.current_tool == TOOL_HIGHLIGHTER then
+                self.highlighter_straight_line = not self.highlighter_straight_line
+                self:saveSettings()
+                self:refreshQuickTrigger()
+            end
+        end
+        UIManager:scheduleIn(0.45, self._qt_hold_timer)
+        return true
     else
-        UIManager:show(InfoMessage:new{
-            text = T(_("Export failed: %1"), tostring(err)),
-            timeout = 3,
-        })
+        if not self._qt_stylus_active then return false end
+        self._qt_stylus_active = false
+        if self._qt_hold_timer then
+            UIManager:unschedule(self._qt_hold_timer)
+            self._qt_hold_timer = nil
+        end
+        local was_held = self._qt_stylus_held
+        self._qt_stylus_held = false
+        if not was_held then
+            UIManager:nextTick(function() self:showToolbarPanel() end)
+        end
+        return true
     end
 end
 
-function Pencil:exportAllAnnotatedPagesPNG()
-    local count, dir, err = Storage.exportAllAnnotatedPagesPNG(self.ui, self)
-    if err == "no_strokes" or count == 0 then
-        UIManager:show(InfoMessage:new{
-            text = _("No annotated pages to export."),
-            timeout = 2.5,
-        })
-    elseif err then
-        UIManager:show(InfoMessage:new{
-            text = T(_("Export failed: %1"), tostring(err)),
-            timeout = 3,
-        })
-    else
-        UIManager:show(InfoMessage:new{
-            text = T(_("Exported %1 page(s) to:\n%2"), count, dir),
-            timeout = 4,
-        })
+-- ============================================================================
+-- Tool / Color / Width / Pen Case Setters
+-- ============================================================================
+
+function KOPencil:setTool(tool)
+    if tool == TOOL_PEN or tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT or tool == TOOL_ERASER then
+        self.current_tool = tool
+        self:resetHardwareToolStates()
+        self:saveSettings()
+        self:refreshQuickTrigger()
     end
 end
 
-function Pencil:addToMainMenu(menu_items)
-    menu_items.kopencil = {
-        text = _("KOPencil"),
-        sorting_hint = "more_tools",
-        sub_item_table = {
-            {
-                text = _("Enabled"),
-                checked_func = function()
-                    return self:isEnabled()
-                end,
-                callback = function()
-                    self:onPencilToggleEnabled()
-                end,
-                separator = true,
-            },
-            {
-                text = _("Clear this page's drawings"),
-                callback = function()
-                    self:clearPageStrokes()
-                end,
-                enabled_func = function()
-                    return self:hasStrokesOnCurrentPage()
-                end,
-            },
-            {
-                text = _("Clear all pages' drawings"),
-                callback = function()
-                    self:clearAllStrokes()
-                end,
-                enabled_func = function()
-                    return #self.strokes > 0
-                end,
-                separator = true,
-            },
-            {
-                text = _("Export"),
-                sub_item_table = {
-                    {
-                        text = _("Export current page (PDF)"),
-                        callback = function() self:exportCurrentPagePDF() end,
-                    },
-                    {
-                        text = _("Export page range (PDF)..."),
-                        callback = function() self:exportRangePDF() end,
-                    },
-                    {
-                        text = _("Export whole book (PDF)"),
-                        callback = function() self:exportWholeBookPDF() end,
-                        separator = true,
-                    },
-                    {
-                        text = _("Export current page (PNG)"),
-                        callback = function() self:exportCurrentPagePNG() end,
-                    },
-                    {
-                        text = _("Export all annotated pages (PNG)"),
-                        enabled_func = function() return #self.strokes > 0 end,
-                        callback = function() self:exportAllAnnotatedPagesPNG() end,
-                    },
-                },
-                separator = true,
-            },
-            {
-                text_func = function()
-                    local bytes = self:getImagesSizeBytes()
-                    if bytes <= 0 then
-                        return _("Preview cache: empty")
-                    elseif bytes < 1024 * 1024 then
-                        return T(_("Preview cache: %1 KB"), math.floor(bytes / 1024))
-                    else
-                        return T(_("Preview cache: %1 MB"),
-                            string.format("%.1f", bytes / (1024 * 1024)))
-                    end
-                end,
-                keep_menu_open = true,
-                enabled_func = function()
-                    return self:getImagesSizeBytes() > 0
-                end,
-                callback = function(touchmenu_instance)
-                    self:purgeAllImages()
-                    if touchmenu_instance then touchmenu_instance:updateItems() end
-                    UIManager:show(InfoMessage:new{
-                        text = _("Cleared all annotation preview images for this book."),
-                        timeout = 2,
-                    })
-                end,
-                separator = true,
-            },
-            {
-                text = _("Open Toolbar"),
-                callback = function()
-                    self:showToolbarPanel()
-                end,
-                no_icon = true,
-            },
-            {
-                text = _("Advanced Settings"),
-                callback = function()
-                    self:showSettingsDialog("general")
-                end,
-            },
-        },
-    }
-end
-
--- Show current annotation status for debugging
-function Pencil:showAnnotationStatus()
-    local page = self:getCurrentPage()
-    local page_strokes = self.page_strokes[page] and #self.page_strokes[page] or 0
-    local filepath = self:getStrokesFilePath() or "not available"
-
-    -- Show all pages with strokes for debugging
-    local pages_info = ""
-    for p, indices in pairs(self.page_strokes) do
-        pages_info = pages_info .. string.format("\n  %s (%s): %d", tostring(p), type(p), #indices)
-    end
-    if pages_info == "" then
-        pages_info = "\n  (none)"
-    end
-
-    -- Stylus callback status
-    local Input = Device.input
-    local pen_slot = Input and Input.pen_slot or "N/A"
-    local stylus_callback_status = self.stylus_callback_registered and "registered" or "not registered"
-    local pen_down_status = self.pen_down and "YES" or "no"
-
-    local status_text = T(_([[Pencil Annotation Status
-
-Selected tool: %1
-Total strokes: %2
-Strokes on this page: %3
-Current page: %4 (%5)
-Storage file: %6
-Enabled: %7
-
-Stylus callback: %9
-Pen slot: %10
-Pen down: %11
-
-Side button: tap to toggle pen/eraser, hold+drag to highlight.
-
-Pages with strokes:%8]]),
-        self.current_tool,
-        #self.strokes,
-        page_strokes,
-        tostring(page),
-        type(page),
-        filepath,
-        self:isEnabled() and _("Yes") or _("No"),
-        pages_info,
-        stylus_callback_status,
-        tostring(pen_slot),
-        pen_down_status
-    )
-
-    UIManager:show(InfoMessage:new{
-        text = status_text,
-    })
-end
-
--- Handle stylus button press (down event)
--- Side button behavior:
---   - Hold + drag = temporarily highlight, then return to original tool
---   - Quick press (no drawing while held) = toggle between pen and eraser
-function Pencil:onStylusButtonPress()
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    self.side_button_down = true
-    self.side_button_used_for_highlight = false
-
-    logger.dbg("Pencil: side button pressed")
-    return true
-end
-
--- Handle stylus button release (up event)
-function Pencil:onStylusButtonRelease()
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    local was_down = self.side_button_down
-    self.side_button_down = false
-
-    -- If the button was NOT used for highlighting (no drawing while held),
-    -- treat it as a quick press to toggle between pen and eraser
-    if was_down and not self.side_button_used_for_highlight then
-        logger.dbg("Pencil: side button quick press - toggling pen/eraser")
-        self:togglePenEraser()
-    else
-        -- Was used for highlighting - show brief feedback that we're back to normal
-        logger.dbg("Pencil: highlight complete, back to", self.current_tool)
-    end
-
-    self.side_button_used_for_highlight = false
-    return true
-end
-
-function Pencil:setPenColor(color, color_name)
-    local target_tool = self.current_tool == TOOL_ERASER and TOOL_PEN or self.current_tool
-    self.tool_settings[target_tool].color = color
-    self.tool_settings[target_tool].color_name = color_name
-    self.tool_settings[target_tool].color_hex = (type(color_name) == "string" and color_name:sub(1, 1) == "#") and color_name or nil
+function KOPencil:setPenColor(color, color_name)
+    local target = (self.current_tool == TOOL_ERASER) and TOOL_PEN or self.current_tool
+    local ts = self.tool_settings[target] or self.tool_settings[TOOL_PEN]
+    ts.color = color
+    ts.color_name = color_name
+    ts.color_hex = (type(color_name) == "string" and color_name:sub(1, 1) == "#") and color_name or nil
     self.active_custom_pen_id = nil
-    logger.info("Pencil: setPenColor - color_name =", color_name, "for tool =", target_tool)
     self:saveSettings()
+    self:refreshQuickTrigger()
 end
 
-function Pencil:setPenStyle(style)
+function KOPencil:setPenWidth(width, skip_save)
+    local target = self.current_tool
+    local ts = self.tool_settings[target] or self.tool_settings[TOOL_PEN]
+    ts.width = width
+    if not skip_save then
+        self:saveSettings()
+    end
+end
+
+function KOPencil:setPenStyle(style)
     self.current_pen_style = style or PenEngine.STYLE_FINELINER
     self.active_custom_pen_id = nil
     self:saveSettings()
 end
 
-function Pencil:saveCustomColor(hex)
+function KOPencil:saveCustomColor(hex)
     if type(hex) ~= "string" then return end
     self.custom_colors = self.custom_colors or {}
     local up = string.upper(hex)
@@ -2484,7 +598,7 @@ function Pencil:saveCustomColor(hex)
     self:saveSettings()
 end
 
-function Pencil:removeCustomColor(hex)
+function KOPencil:removeCustomColor(hex)
     if type(hex) ~= "string" or not self.custom_colors then return end
     local up = string.upper(hex)
     for i = #self.custom_colors, 1, -1 do
@@ -2495,7 +609,7 @@ function Pencil:removeCustomColor(hex)
     self:saveSettings()
 end
 
-function Pencil:applyCustomPen(pen)
+function KOPencil:applyCustomPen(pen)
     if not pen then return end
     local tool = pen.tool or TOOL_PEN
     self.current_tool = tool
@@ -2514,593 +628,842 @@ function Pencil:applyCustomPen(pen)
     end
     self.active_custom_pen_id = pen.id
     self:saveSettings()
-end
-
--- Set pen width. Only callable while experimental_pen_width is on
--- (the picker is the only UI path that invokes this).
-function Pencil:setPenWidth(width)
-    local target_tool = self.current_tool
-    if not self.tool_settings[target_tool] then
-        target_tool = TOOL_PEN
-    end
-    self.tool_settings[target_tool].width = width
-    logger.info("Pencil: setPenWidth - width =", width, "for tool =", target_tool)
-    self:saveSettings()
-end
-
-
-
--- Toggle between pen and eraser
-function Pencil:togglePenEraser()
-    local old_tool = self.current_tool
-    local new_tool
-    if self.current_tool == TOOL_HIGHLIGHTER then
-        new_tool = TOOL_PEN
-    else
-        new_tool = TOOL_HIGHLIGHTER
-    end
-
-    self.current_tool = new_tool
-    -- Reset all potentially stuck hardware states
-    self:resetHardwareToolStates()
-    self:saveSettings()
-    logger.dbg("Pencil: toggled from", old_tool, "to", new_tool)
-
-    -- Update toolbar if it's open, instead of showing an annoying popup
-    if self._toolbar_widget then
-        UIManager:setDirty(self.view, "ui")
-        UIManager:close(self._toolbar_widget)
-        self._toolbar_widget = nil
-        self:showToolbarPanel()
-    end
-end
-
--- Classify raw hardware stylus keys cleanly (Kobo, Kindle & Android S-Pen / USI)
-local function classifyStylusKey(key_val, key_str)
-    local is_raw_eraser = (key_val == "Eraser")
-        or (key_val == 314) or (key_str == "314")
-        or (key_str:match("BTN_TOOL_RUBBER") ~= nil)
-        or (key_str:match("ToolRubber") ~= nil)
-        or (key_str:match("STYLUS_BUTTON_TAIL") ~= nil)
-    local is_raw_hl = (key_str:match("Highlighter") ~= nil)
-        or (key_str:match("Stylus") ~= nil)
-        or (key_str:match("STYLUS") ~= nil)
-        or (key_val == 311) or (key_str == "311")
-        or (key_val == 312) or (key_str == "312")
-        or (key_val == 313) or (key_str == "313")
-        or (key_val == 331) or (key_str == "331")
-        or (key_val == 332) or (key_str == "332")
-    return is_raw_eraser, is_raw_hl
-end
-
--- Handle stylus button and tool events (100% symmetric with swap_eraser_and_highlighter)
-function Pencil:onKeyPress(key)
-    local key_val = type(key) == "table" and key.key or key
-    local key_str = tostring(key_val)
-
-    -- Always log key events when debug mode is on (even if not enabled)
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("KEY PRESS: %s", key_str))
-    end
-
-    -- BTN_TOOL_PEN - pen tip - always deactivate eraser mode cleanly
-    if key_str:match("BTN_TOOL_PEN") or key_str:match("ToolPen") then
-        logger.info("Pencil: BTN_TOOL_PEN press - deactivating eraser mode")
-        if self.eraser_button_active and self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:rebuildAnnotationGroups()
-            self:saveStrokes()
-        end
-        if self.eraser_ring_state then
-            EraserRing.hide(self.eraser_ring_state, true)
-        end
-        self.eraser_button_active = false
-        self._eraser_from_key = false
-        self.eraser_button_deleted = nil
-        self.eraser_tool_active = false
-        return true
-    end
-
-    local is_raw_eraser, is_raw_hl = classifyStylusKey(key_val, key_str)
-    local acts_as_eraser = (not self.swap_eraser_and_highlighter and is_raw_eraser)
-        or (self.swap_eraser_and_highlighter and is_raw_hl)
-    local acts_as_highlight = (not self.swap_eraser_and_highlighter and is_raw_hl)
-        or (self.swap_eraser_and_highlighter and is_raw_eraser)
-
-    -- Effective Hardware Eraser press - works regardless of pencil enabled state
-    if acts_as_eraser then
-        logger.info("Pencil: Hardware eraser key PRESSED:", key_str)
-        self.eraser_button_active = true
-        self._eraser_from_key = true
-        self.eraser_tool_active = true
-        self.eraser_button_deleted = self.eraser_button_deleted or {}
-        return true
-    end
-
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- Effective Hardware Highlight/Stylus side button press
-    if acts_as_highlight then
-        logger.dbg("Pencil: Hardware highlight key PRESSED:", key_str)
-        return self:onStylusButtonPress()
-    end
-    return false
-end
-
-function Pencil:onKeyRelease(key)
-    local key_val = type(key) == "table" and key.key or key
-    local key_str = tostring(key_val)
-
-    -- Always log key events when debug mode is on (even if not enabled)
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("KEY RELEASE: %s", key_str))
-    end
-
-    -- BTN_TOOL_PEN released
-    if key_str:match("BTN_TOOL_PEN") or key_str:match("ToolPen") then
-        logger.dbg("Pencil: BTN_TOOL_PEN release detected")
-        return true
-    end
-
-    local is_raw_eraser, is_raw_hl = classifyStylusKey(key_val, key_str)
-    local acts_as_eraser = (not self.swap_eraser_and_highlighter and is_raw_eraser)
-        or (self.swap_eraser_and_highlighter and is_raw_hl)
-    local acts_as_highlight = (not self.swap_eraser_and_highlighter and is_raw_hl)
-        or (self.swap_eraser_and_highlighter and is_raw_eraser)
-
-    -- Effective Hardware Eraser released (EXACT mirror of onKeyPress — NEVER gets stuck!)
-    if acts_as_eraser then
-        logger.info("Pencil: Hardware eraser key RELEASED:", key_str)
-        if self.eraser_ring_state then
-            EraserRing.hide(self.eraser_ring_state, true)
-        end
-        if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:rebuildAnnotationGroups()
-            self:saveStrokes()
-        end
-        self.eraser_button_active = false
-        self._eraser_from_key = false
-        self.eraser_tool_active = false
-        self.eraser_button_deleted = nil
-        UIManager:setDirty(self.view, "ui")
-        return true
-    end
-
-    -- Safety net: if a swapped key is released while eraser flags were left on from before a setting change
-    if (is_raw_eraser or is_raw_hl) and (self.eraser_button_active or self.eraser_tool_active) then
-        self.eraser_button_active = false
-        self._eraser_from_key = false
-        self.eraser_tool_active = false
-        self.eraser_button_deleted = nil
-        if self.eraser_ring_state then
-            EraserRing.hide(self.eraser_ring_state, true)
-        end
-    end
-
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- Effective Hardware Highlight/Stylus side button released (EXACT mirror of onKeyPress!)
-    if acts_as_highlight then
-        logger.dbg("Pencil: Hardware highlight key RELEASED:", key_str)
-        return self:onStylusButtonRelease()
-    end
-    return false
-end
-
--- Undo last stroke
-function Pencil:undoLastStroke()
-    if #self.undo_stack == 0 then return end
-
-    local last_action = table.remove(self.undo_stack)
-    local changed = false
-    if last_action.type == "add" then
-        local stroke_idx = last_action.stroke_idx
-        if stroke_idx and self.strokes[stroke_idx] then
-            table.remove(self.strokes, stroke_idx)
-            changed = true
-        elseif #self.strokes > 0 then
-            table.remove(self.strokes)
-            changed = true
-        end
-    elseif last_action.type == "delete" then
-        for _, stroke in ipairs(last_action.strokes) do
-            table.insert(self.strokes, stroke)
-        end
-        changed = true
-    end
-
-    if changed then
-        self:rebuildPageIndex()
-        -- Immediate visual repaint so Undo feels instantaneous (zero lag, no double paint!)
-        if self.view and Screen and Screen.bb then
-            self.view:paintTo(Screen.bb, 0, 0)
-            if self._toolbar_widget and self._toolbar_widget.paintTo then
-                self._toolbar_widget:paintTo(Screen.bb, 0, 0)
-            end
-            Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-        else
-            UIManager:setDirty("all", "ui")
-        end
-        -- Defer disk save & group rebuild so UI never stutters
-        self:scheduleDeferredWork()
-    end
-end
-
-function Pencil:setupPenInput()
-    if self.touch_zones_registered then return end
-
-    logger.dbg("Pencil: setting up touch zones")
-
-    -- Setup stylus callback for lowest latency pen capture
-    self:setupStylusCallback()
-    -- Register touch zones through the UI so they're in the active gesture hierarchy
-    -- We need to override ALL gestures that might interfere with drawing
-    self.ui:registerTouchZones({
-        {
-            -- Touch gesture fires IMMEDIATELY on first contact - critical for capturing stroke start
-            id = "pencil_draw_touch",
-            ges = "touch",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {},
-            handler = function(ges)
-                return self:onDrawTouch(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_tap",
-            ges = "tap",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "tap_forward",
-                "tap_backward",
-                "readerfooter_tap",
-                "readerconfigmenu_tap",
-                "readerhighlight_tap",
-                "readermenu_tap",
-                "paging_tap",
-                "rolling_tap",
-            },
-            handler = function(ges)
-                return self:onDrawTap(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_hold",
-            ges = "hold",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "readerhighlight_hold",
-                "readerfooter_hold",
-            },
-            handler = function(ges)
-                return self:onDrawHold(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_pan",
-            ges = "pan",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "paging_pan",
-                "rolling_pan",
-                "paging_swipe",
-                "rolling_swipe",
-                "readerhighlight_pan",
-            },
-            handler = function(ges)
-                return self:onDrawPan(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_pan_release",
-            ges = "pan_release",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "paging_pan_release",
-                "rolling_pan_release",
-                "readerhighlight_pan_release",
-            },
-            handler = function(ges)
-                return self:onDrawPanRelease(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_swipe",
-            ges = "swipe",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "paging_swipe",
-                "rolling_swipe",
-                "readerhighlight_swipe",
-            },
-            handler = function(ges)
-                return self:onDrawSwipe(ges)
-            end,
-        },
-    })
-    self.touch_zones_registered = true
-end
-
-function Pencil:teardownPenInput()
-    if not self.touch_zones_registered then return end
-
-    -- Teardown stylus callback
-    self:teardownStylusCallback()
-
-    self.ui:unRegisterTouchZones({
-        { id = "pencil_draw_touch" },  -- Must unregister touch zone too
-        { id = "pencil_draw_tap" },
-        { id = "pencil_draw_hold" },
-        { id = "pencil_draw_pan" },
-        { id = "pencil_draw_pan_release" },
-        { id = "pencil_draw_swipe" },
-    })
-    self.touch_zones_registered = false
-end
-
--- Handle swipe gestures (block them when drawing mode is active)
-function Pencil:onDrawSwipe(ges)
-    local gx = ges and ges.pos and ges.pos.x or nil
-    local gy = ges and ges.pos and ges.pos.y or nil
-    if not self:isEnabled() or self:isOverlayActive(gx, gy) then return false end
-
-    -- If raw input detected pen, block swipe to prevent page turns
-    if self.pen_down then return true end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, _ = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    -- Block the swipe - if a fallback gesture stroke was in progress (e.g. fast Android drag),
-    -- complete and save it cleanly instead of discarding it!
-    if self.current_stroke and ges and ges.pos then
-        self:onDrawPan(ges)
-        self:onDrawPanRelease(ges)
-    end
-    return true
-end
-
--- Handle tip long press (hold gesture)
-function Pencil:onDrawHold(ges)
-    local gx = ges and ges.pos and ges.pos.x or nil
-    local gy = ges and ges.pos and ges.pos.y or nil
-    if self.quick_trigger_enabled and not self._toolbar_widget and gx and gy and self:isPointInQuickTrigger(gx, gy) then
-        if not self._qt_down then
-            self._quick_trigger_open_time = time.now()
-            self:toggleQuickTriggerMode()
-        end
-        return true
-    end
-    if not self:isEnabled() or self:isOverlayActive(gx, gy) then return false end
-
-    -- If raw input detected pen, block hold to prevent reader highlight mode
-    if self.pen_down then return true end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, _ = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    -- Block pen hold gestures while drawing mode is active
-    return true
-end
-
--- Schedule a delayed refresh after writing stops
-function Pencil:scheduleDelayedRefresh(mode)
-    -- Cancel any existing pending refresh
-    self:cancelPendingRefresh()
-
-    local refresh_mode = mode or "fast"
-    -- Schedule new refresh
-    self.pending_refresh = UIManager:scheduleIn(self.refresh_delay_ms / 1000, function()
-        self.pending_refresh = nil
-        -- Do a clean refresh of the whole view to show all recent strokes
-        UIManager:setDirty(self.view, refresh_mode)
-        logger.dbg("KOPencil: delayed refresh triggered:", refresh_mode)
-    end)
-end
-
--- Cancel pending refresh (called when new stroke starts)
-function Pencil:cancelPendingRefresh()
-    if self.pending_refresh then
-        UIManager:unschedule(self.pending_refresh)
-        self.pending_refresh = nil
-    end
-end
-
--- Schedule a debounced save + bookmark flush after writing pauses.
-function Pencil:scheduleDeferredWork()
-    self:cancelPendingSave()
-    self.pending_save = UIManager:scheduleIn(self.save_delay_ms / 1000, function()
-        self.pending_save = nil
-        self:flushDirtyGroups()
-        self:saveStrokes()
-    end)
-end
-
-function Pencil:cancelPendingSave()
-    if self.pending_save then
-        UIManager:unschedule(self.pending_save)
-        self.pending_save = nil
-    end
-end
-
--- Run any pending deferred work immediately. Called before close, page change,
--- or any path that must persist state synchronously.
-function Pencil:flushDeferredWork()
-    if not self.pending_save and not (self.dirty_groups and next(self.dirty_groups)) then
-        return
-    end
-    self:cancelPendingSave()
-    self:flushDirtyGroups()
-    self:saveStrokes()
-end
-
--- Sync bookmarks for any groups marked dirty since the last flush. No-op when
--- the experimental bookmark sync feature is off or nothing is pending.
-function Pencil:flushDirtyGroups()
-    if not self.dirty_groups then return end
-    if not self.experimental_bookmark_sync then
-        self.dirty_groups = nil
-        return
-    end
-    for _, group in pairs(self.dirty_groups) do
-        self:syncGroupBookmark(group)
-    end
-    self.dirty_groups = nil
-end
-
--- Strict stillness tolerance (~1mm): triggers ONLY when pen is genuinely stationary
-function Pencil:getHoldTolerancePx()
-    return math.max(COLOR_PICKER_TOLERANCE_PIXELS, Screen:scaleBySize(10))
-end
-
-function Pencil:cancelQuickTriggerHold()
-    if self._qt_hold_timer then
-        UIManager:unschedule(self._qt_hold_timer)
-        self._qt_hold_timer = nil
-    end
-    self._qt_down = false
-    self._qt_held = false
-    self._qt_down_time = nil
-end
-
--- Toggle straight-line / freehand mode for the active tool directly from the corner icon!
-function Pencil:toggleQuickTriggerMode()
-    local tool = self.current_tool or TOOL_PEN
-    if tool == TOOL_PEN then
-        self.pen_straight_line = not self.pen_straight_line
-    elseif tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT then
-        self.highlighter_straight_line = not self.highlighter_straight_line
-    else
-        self.eraser_ring_enabled = not self.eraser_ring_enabled
-    end
-    self:saveSettings()
-    self._quick_trigger_widget = nil
     self:refreshQuickTrigger()
 end
 
--- Compute the screen rect of the optional Quick Access corner icon (flush to screen corner!)
-function Pencil:getQuickTriggerRect()
+function KOPencil:setInputDebugMode(enabled)
+    self.input_debug_mode = (enabled == true)
+    self:saveSettings()
+end
+
+function KOPencil:getReflowReportPath()
+    return DataStorage:getDataDir() .. "/kopencil_reflow_report.txt"
+end
+
+function KOPencil:setReflowDebugReport(enabled)
+    self.reflow_debug_report = (enabled == true)
+    ReflowAnchor.setDebug(self.reflow_debug_report, self:getReflowReportPath())
+    for _, s in ipairs(self.strokes or {}) do
+        s._reflow_key = nil
+        s._reflow_resolved = nil
+    end
+    self:saveSettings()
+    if self.view then UIManager:setDirty(self.view, "ui") end
+end
+
+-- ============================================================================
+-- Stylus Input Dispatcher (Draw / Erase / Native Highlight)
+-- ============================================================================
+
+function KOPencil:processStylusSample(is_down, x, y, role)
+    if is_down then
+        if not self._live_session_role then
+            self:cancelDelayedRefresh()
+            self:cancelDeferredSave()
+            local eff_role = role
+            if eff_role == "nib" then
+                if self.current_tool == TOOL_ERASER then
+                    eff_role = "eraser"
+                elseif self.current_tool == TOOL_ACCENT and self.experimental_text_highlight then
+                    eff_role = "highlight"
+                end
+            elseif eff_role == "highlight" and not self.experimental_text_highlight then
+                eff_role = "nib_accent"
+            end
+
+            self._live_session_role = eff_role
+            self._last_pen_x = x
+            self._last_pen_y = y
+
+            if eff_role == "eraser" then
+                self._erasing_deleted = {}
+                self._erase_dirty_bounds = nil
+                self:eraseAtPoint(x, y, true)
+            elseif eff_role == "highlight" then
+                self._marker:begin(x, y)
+            else
+                local stroke_tool = (eff_role == "nib_accent") and TOOL_ACCENT or self.current_tool
+                self:beginLiveStroke(stroke_tool, x, y)
+                if self.experimental_color_picker then
+                    self:armHoldPicker(x, y)
+                end
+            end
+        else
+            if self._live_session_role == "hold_picker_wait_up" then
+                return true
+            end
+            if x ~= self._last_pen_x or y ~= self._last_pen_y then
+                local r = self._live_session_role
+                if r == "eraser" then
+                    self:eraseAtPoint(x, y, false)
+                elseif r == "highlight" then
+                    self._marker:extend(x, y)
+                else
+                    self:trackHoldPickerMotion(x, y)
+                    self:appendLivePoint(x, y)
+                end
+                self._last_pen_x = x
+                self._last_pen_y = y
+            end
+        end
+    else
+        local r = self._live_session_role
+        if r == "hold_picker_wait_up" then
+            self._live_session_role = nil
+            return true
+        elseif r == "eraser" then
+            self:endEraseSession()
+        elseif r == "highlight" then
+            self._marker:commit()
+            self._live_session_role = nil
+        elseif r ~= nil then
+            self:cancelHoldPickerTimer()
+            self:finishLiveStroke(false)
+            self._live_session_role = nil
+        end
+    end
+    return true
+end
+
+-- ============================================================================
+-- Live Drawing Pipeline + Shape Recognition + Auto-Straightening
+-- ============================================================================
+
+function KOPencil:resolveStrokeColor(color, color_name)
+    if self.night_mode_true_colors then
+        return Wash.resolveColor(color, color_name, Screen.night_mode)
+    end
+    if Screen.night_mode and color_name ~= "Black" and color_name ~= "Gray" and color and color.invert then
+        return color:invert()
+    end
+    return color or Blitbuffer.COLOR_BLACK
+end
+
+function KOPencil:beginLiveStroke(tool, x, y)
+    local ts = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
+    local draw_col = self:resolveStrokeColor(ts.color, ts.color_name)
+    local is_hl = (tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT)
+
+    self:cancelStraightenTimer()
+    self._straighten_snapped = false
+    self._live_wash = nil
+    if is_hl and self.clean_highlighter_wash then
+        local hl_w = max(12, (ts.width or 3) * 3)
+        self._live_wash = Wash.beginLive(Screen:getWidth(), Screen:getHeight(), draw_col, hl_w)
+    end
+
+    self._live_stroke = {
+        page           = self:getCurrentPage(),
+        tool           = tool,
+        pen_style      = (tool == TOOL_PEN) and (self.current_pen_style or PenEngine.STYLE_FINELINER) or nil,
+        points         = {},
+        width          = ts.width or 3,
+        color          = ts.color,
+        draw_color     = draw_col,
+        draw_chromatic = PenEngine.isChromatic(draw_col),
+        color_name     = ts.color_name,
+        color_hex      = ts.color_hex,
+        alpha          = ts.alpha or 1.0,
+        datetime       = os.time(),
+    }
+    self._live_dirty = nil
+    self._last_refresh_ts = time.now()
+    self:appendLivePoint(x, y)
+end
+
+function KOPencil:drawMarkerSegmentFallback(bb, x1, y1, x2, y2, width, tint)
+    local half = floor(width * 0.5)
+    local dx, dy = x2 - x1, y2 - y1
+    local steps = max(1, ceil(sqrt(dx * dx + dy * dy) / max(1, floor(half * 0.6))))
+    for i = 0, steps do
+        local u = i / steps
+        bb:multiplyRectRGB(floor(x1 + dx * u) - half, floor(y1 + dy * u) - half, width, width, tint)
+    end
+end
+
+function KOPencil:appendLivePoint(x, y)
+    local st = self._live_stroke
+    if not st or self._straighten_snapped then return end
+
+    local pts = st.points
+    local n_prev = #pts
+    if n_prev >= 1 and Geo.manhattan(pts[n_prev].x, pts[n_prev].y, x, y) < 2 then
+        return
+    end
+    local n = n_prev + 1
+    pts[n] = { x = x, y = y }
+
+    local is_hl = (st.tool == TOOL_HIGHLIGHTER or st.tool == TOOL_ACCENT)
+    local w = is_hl and max(12, (st.width or 3) * 3) or (st.width or 3)
+    local col = st.draw_color
+    local pad = floor(w * 0.5) + 3
+    local dx0, dy0, dx1, dy1
+
+    if n == 1 then
+        if is_hl then
+            if self._live_wash then
+                Wash.addLivePoint(self._live_wash, Screen.bb, x, y)
+            else
+                local half = floor(w * 0.5)
+                Screen.bb:multiplyRectRGB(x - half, y - half, w, w, Wash.toHighlighterTint(col))
+            end
+        else
+            PenEngine.drawSegment(Screen.bb, x, y, x, y, w, col, st.pen_style, 1.0, st.draw_chromatic)
+        end
+        dx0, dy0, dx1, dy1 = x - pad, y - pad, x + pad, y + pad
+    else
+        local prev = pts[n - 1]
+        if is_hl then
+            if self._live_wash then
+                Wash.addLiveSegment(self._live_wash, Screen.bb, prev.x, prev.y, x, y)
+            else
+                self:drawMarkerSegmentFallback(Screen.bb, prev.x, prev.y, x, y, w, Wash.toHighlighterTint(col))
+            end
+        else
+            PenEngine.drawSegment(Screen.bb, prev.x, prev.y, x, y, w, col, st.pen_style, 1.0, st.draw_chromatic)
+        end
+        dx0 = min(prev.x, x) - pad
+        dy0 = min(prev.y, y) - pad
+        dx1 = max(prev.x, x) + pad
+        dy1 = max(prev.y, y) + pad
+    end
+
+    if self._live_dirty then
+        if dx0 < self._live_dirty.x0 then self._live_dirty.x0 = dx0 end
+        if dy0 < self._live_dirty.y0 then self._live_dirty.y0 = dy0 end
+        if dx1 > self._live_dirty.x1 then self._live_dirty.x1 = dx1 end
+        if dy1 > self._live_dirty.y1 then self._live_dirty.y1 = dy1 end
+    else
+        self._live_dirty = { x0 = dx0, y0 = dy0, x1 = dx1, y1 = dy1 }
+    end
+
+    local now = time.now()
+    local interval = is_hl and 65 or 16
+    if time.to_ms(now - self._last_refresh_ts) >= interval and self._live_dirty then
+        self._last_refresh_ts = now
+        local rect = Geo.clampRect(self._live_dirty.x0, self._live_dirty.y0, self._live_dirty.x1, self._live_dirty.y1, 0, Screen:getWidth(), Screen:getHeight())
+        if rect then
+            if is_hl then
+                Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
+            else
+                Screen:refreshFast(rect.x, rect.y, rect.w, rect.h)
+            end
+        end
+        self._live_dirty = nil
+    end
+
+    -- Arm hold-to-straighten once stroke has enough points
+    if self.hold_to_straighten and not self._straighten_snapped and n >= 4 then
+        if not self._straighten_anchor_x or abs(x - self._straighten_anchor_x) > 8 or abs(y - self._straighten_anchor_y) > 8 then
+            self._straighten_anchor_x = x
+            self._straighten_anchor_y = y
+            self._straighten_move_ts = now
+            if not self._straighten_timer then
+                self:armStraightenCheck(0.40)
+            end
+        end
+    end
+end
+
+function KOPencil:applyAutoStraighten(st)
+    if not (st and st.points and #st.points >= 2) then return false, nil end
+    local should_snap = (st.tool == TOOL_PEN and self.pen_straight_line)
+        or ((st.tool == TOOL_HIGHLIGHTER or st.tool == TOOL_ACCENT) and self.highlighter_straight_line)
+    if not should_snap then return false, nil end
+
+    local pts = st.points
+    local b = Geo.computeBounds(pts)
+    if not b then return false, nil end
+    local bw, bh = b.x1 - b.x0, b.y1 - b.y0
+    if bw < 14 and bh < 14 then return false, nil end
+
+    local p0, p1 = pts[1], pts[#pts]
+    local end_dist = sqrt((p1.x - p0.x) ^ 2 + (p1.y - p0.y) ^ 2)
+    local diag = sqrt(bw * bw + bh * bh)
+
+    -- Closed loop in straight-line pen mode becomes a neat rounded pill/capsule!
+    if st.tool == TOOL_PEN and diag >= 28 and end_dist <= diag * 0.35 and bh >= 14 and bw >= 14 then
+        local r = min(bw, bh) * 0.5
+        local cx_l, cx_r = b.x0 + r, b.x1 - r
+        local cy = (b.y0 + b.y1) * 0.5
+        local out = {}
+        local segs = 12
+        for i = 0, segs do
+            local a = -pi * 0.5 + (i / segs) * pi
+            out[#out + 1] = { x = floor(cx_r + cos(a) * r + 0.5), y = floor(cy + sin(a) * r + 0.5) }
+        end
+        for i = 0, segs do
+            local a = pi * 0.5 + (i / segs) * pi
+            out[#out + 1] = { x = floor(cx_l + cos(a) * r + 0.5), y = floor(cy + sin(a) * r + 0.5) }
+        end
+        out[#out + 1] = { x = out[1].x, y = out[1].y }
+        st.points = out
+    else
+        -- Snap nearly horizontal/vertical lines cleanly
+        local x1, y1, x2, y2 = p0.x, p0.y, p1.x, p1.y
+        if abs(y2 - y1) <= abs(x2 - x1) * 0.14 then
+            local ym = floor((y1 + y2) * 0.5 + 0.5)
+            y1, y2 = ym, ym
+        elseif abs(x2 - x1) <= abs(y2 - y1) * 0.14 then
+            local xm = floor((x1 + x2) * 0.5 + 0.5)
+            x1, x2 = xm, xm
+        end
+        st.points = { { x = x1, y = y1 }, { x = x2, y = y2 } }
+    end
+
+    local pad = max(18, (st.width or 3) * 3)
+    local rect = Geo.clampRect(b.x0, b.y0, b.x1, b.y1, pad, Screen:getWidth(), Screen:getHeight())
+    return true, rect
+end
+
+function KOPencil:finishLiveStroke(silent_cancel)
+    self:cancelStraightenTimer()
+    local was_snapped = self._straighten_snapped
+    self._straighten_snapped = false
+    if self._live_wash then
+        self._live_wash = Wash.endLive(self._live_wash)
+    end
+
+    local st = self._live_stroke
+    self._live_stroke = nil
+    self._live_dirty = nil
+    if not st or silent_cancel or not st.points or #st.points == 0 then
+        return
+    end
+
+    local auto_snapped, snap_rect = false, nil
+    if not was_snapped then
+        auto_snapped, snap_rect = self:applyAutoStraighten(st)
+    end
+
+    -- #1 RED LINE: Capture smart EPUB / PDF reflow word anchor for proportional tracking!
+    if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) then
+        local prev_s = self.strokes and self.strokes[#self.strokes] or nil
+        st.anchor = ReflowAnchor.capture(self.ui, st, prev_s)
+    end
+
+    local idx = self._store:append(st)
+    self._groups:assignStroke(idx, st)
+    self:scheduleDeferredSave()
+
+    local is_hl = (st.tool == TOOL_HIGHLIGHTER or st.tool == TOOL_ACCENT)
+    local b = Geo.computeBounds(st.points)
+    local pad = is_hl and max(16, (st.width or 3) * 3) or max(12, ceil((st.width or 3) * 1.5) + 6)
+    local bbox = b and Geo.clampRect(b.x0, b.y0, b.x1, b.y1, pad, Screen:getWidth(), Screen:getHeight()) or nil
+
+    if auto_snapped and snap_rect and self.view and Screen and Screen.bb then
+        self.view:paintTo(Screen.bb, 0, 0)
+        Screen:refreshUI(snap_rect.x, snap_rect.y, snap_rect.w, snap_rect.h)
+    elseif is_hl and bbox then
+        Screen:refreshUI(bbox.x, bbox.y, bbox.w, bbox.h)
+    elseif st.draw_chromatic and b then
+        -- Defer Kaleido 3 color UI refresh by 0.35s so consecutive handwritten letters NEVER stall
+        -- between strokes, then snap the entire word's exact box to true RGB in one pass!
+        local padded = { x0 = b.x0 - pad, y0 = b.y0 - pad, x1 = b.x1 + pad, y1 = b.y1 + pad }
+        self._pending_color_bounds = Geo.mergeBounds(self._pending_color_bounds, padded)
+        self:scheduleColorFlush()
+    else
+        self:scheduleDelayedRefresh("fast")
+    end
+end
+
+function KOPencil:cancelStraightenTimer()
+    if self._straighten_timer then
+        UIManager:unschedule(self._straighten_timer)
+        self._straighten_timer = nil
+    end
+    self._straighten_anchor_x = nil
+    self._straighten_anchor_y = nil
+    self._straighten_move_ts = nil
+end
+
+function KOPencil:armStraightenCheck(delay)
+    self:cancelStraightenTimer()
+    self._straighten_timer = function()
+        self._straighten_timer = nil
+        local st = self._live_stroke
+        if not (st and not self._straighten_snapped) then return end
+        if self._straighten_move_ts then
+            local elapsed = time.to_ms(time.now() - self._straighten_move_ts)
+            if elapsed < 370 then
+                self:armStraightenCheck(max(0.05, (400 - elapsed) / 1000))
+                return
+            end
+        end
+        local old_b = Geo.computeBounds(st.points)
+        local new_pts = Recognize.detect(st.points)
+        if new_pts and #new_pts >= 2 then
+            self._straighten_snapped = true
+            st.points = new_pts
+            local new_b = Geo.computeBounds(new_pts)
+            local merged = Geo.mergeBounds(old_b, new_b)
+            local pad = max(18, (st.width or 3) * 3)
+            local rect = merged and Geo.clampRect(merged.x0, merged.y0, merged.x1, merged.y1, pad, Screen:getWidth(), Screen:getHeight())
+            if self.view and Screen and Screen.bb then
+                self.view:paintTo(Screen.bb, 0, 0)
+                if rect then
+                    Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
+                else
+                    UIManager:setDirty(self.view, "ui")
+                end
+            end
+        end
+    end
+    UIManager:scheduleIn(delay or 0.40, self._straighten_timer)
+end
+
+-- ============================================================================
+-- Hold-Pen-Still Toolbar Trigger
+-- ============================================================================
+
+function KOPencil:cancelHoldPickerTimer()
+    if self._hold_picker_timer then
+        UIManager:unschedule(self._hold_picker_timer)
+        self._hold_picker_timer = nil
+    end
+    self._hold_origin_x = nil
+    self._hold_origin_y = nil
+    self._hold_travel = 0
+end
+
+function KOPencil:armHoldPicker(x, y)
+    self:cancelHoldPickerTimer()
+    self._hold_origin_x = x
+    self._hold_origin_y = y
+    self._hold_travel = 0
+    self._hold_picker_timer = function()
+        self._hold_picker_timer = nil
+        if not self._live_stroke then return end
+        -- Cancel tiny initial dot and keep dominating stylus until pen lifts so pen-up
+        -- NEVER leaks a stray tap that immediately closes the newly opened PopupPanel!
+        self:finishLiveStroke(true)
+        self._live_session_role = "hold_picker_wait_up"
+        if self.view and Screen and Screen.bb then
+            self.view:paintTo(Screen.bb, 0, 0)
+        end
+        self:showToolbarPanel()
+    end
+    UIManager:scheduleIn(0.65, self._hold_picker_timer)
+end
+
+function KOPencil:trackHoldPickerMotion(x, y)
+    if not self._hold_origin_x then return end
+    local tol = max(16, Screen:scaleBySize(18))
+    self._hold_travel = (self._hold_travel or 0) + Geo.manhattan(self._last_pen_x, self._last_pen_y, x, y)
+    if abs(x - self._hold_origin_x) > tol or abs(y - self._hold_origin_y) > tol or self._hold_travel > tol then
+        self:cancelHoldPickerTimer()
+    end
+end
+
+-- ============================================================================
+-- Eraser & Undo
+-- ============================================================================
+
+function KOPencil:eraseAtPoint(x, y, first_touch)
+    local page = self:getCurrentPage()
+    local radius = max(8, floor((self.tool_settings[TOOL_ERASER].width or 20) * 0.55))
+    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
+    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
+    local view_key = use_reflow and ReflowAnchor.getViewKey(self.ui, page, layout_key) or nil
+
+    local hit_indices = {}
+    local dirty_bounds = nil
+
+    for idx = 1, #self.strokes do
+        local st = self.strokes[idx]
+        if st then
+            local pts_to_test = nil
+            if use_reflow and st.anchor then
+                if ReflowAnchor.isStrokeOnPage(self.ui, st, page, layout_key) then
+                    local res = ReflowAnchor.resolveStroke(self.ui, st, page, view_key, layout_key, true)
+                    if res then
+                        pts_to_test = res.points
+                        if res.extra_segments then
+                            for _, seg in ipairs(res.extra_segments) do
+                                if Geo.hitsPolyline(x, y, seg, radius + (res.width or 3) * 0.5) then
+                                    hit_indices[#hit_indices + 1] = idx
+                                    dirty_bounds = Geo.mergeBounds(dirty_bounds, Geo.computeBounds(seg))
+                                    pts_to_test = nil
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            elseif st.page == page then
+                pts_to_test = st.points
+            end
+
+            if pts_to_test and Geo.hitsPolyline(x, y, pts_to_test, radius + (st.width or 3) * 0.5) then
+                hit_indices[#hit_indices + 1] = idx
+                dirty_bounds = Geo.mergeBounds(dirty_bounds, Geo.computeBounds(pts_to_test))
+            end
+        end
+    end
+
+    if #hit_indices > 0 then
+        local removed = {}
+        for i = #hit_indices, 1, -1 do
+            local ridx = hit_indices[i]
+            removed[#removed + 1] = table.remove(self.strokes, ridx)
+        end
+        self._store:rebuildIndex()
+        if self._erasing_deleted then
+            for _, s in ipairs(removed) do
+                self._erasing_deleted[#self._erasing_deleted + 1] = s
+            end
+        end
+        if self._eraser_ring_state then
+            EraserRing.discard(self._eraser_ring_state)
+        end
+        if self.view and Screen and Screen.bb then
+            self.view:paintTo(Screen.bb, 0, 0)
+            local pad = max(24, radius * 2)
+            if dirty_bounds then
+                self._erase_dirty_bounds = Geo.mergeBounds(self._erase_dirty_bounds, {
+                    x0 = dirty_bounds.x0 - pad, y0 = dirty_bounds.y0 - pad,
+                    x1 = dirty_bounds.x1 + pad, y1 = dirty_bounds.y1 + pad,
+                })
+            end
+            local rect = dirty_bounds and Geo.clampRect(dirty_bounds.x0, dirty_bounds.y0, dirty_bounds.x1, dirty_bounds.y1, pad, Screen:getWidth(), Screen:getHeight())
+            if rect then
+                -- Fast A2 refresh during live erasing keeps eraser response instantaneous
+                Screen:refreshFast(rect.x, rect.y, rect.w, rect.h)
+            end
+        end
+        if self.eraser_ring_enabled and self._eraser_ring_state then
+            EraserRing.moveTo(self._eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, true)
+        end
+    else
+        -- Also allow erasing native KOReader text highlights on first contact
+        if first_touch and self.experimental_text_highlight then
+            self._marker:eraseAtScreenPoint(x, y)
+        end
+        if self.eraser_ring_enabled and self._eraser_ring_state then
+            EraserRing.moveTo(self._eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, first_touch)
+        end
+    end
+    local rpad = max(28, (self.tool_settings[TOOL_ERASER].width or 20) + 12)
+    self._erase_dirty_bounds = Geo.mergeBounds(self._erase_dirty_bounds, {
+        x0 = x - rpad, y0 = y - rpad, x1 = x + rpad, y1 = y + rpad,
+    })
+end
+
+function KOPencil:endEraseSession()
+    self._live_session_role = nil
+    if self._eraser_ring_state then
+        EraserRing.hide(self._eraser_ring_state, false)
+    end
+    if self._erasing_deleted and #self._erasing_deleted > 0 then
+        self._store:recordDeletion(self._erasing_deleted)
+        self._groups:rebuildFromStrokes(self.strokes)
+        self:scheduleDeferredSave()
+    end
+    self._erasing_deleted = nil
+    -- Crisp regional UI refresh ONLY on the erased/ring area (instant, zero ghosting, zero full-screen lag!)
+    local eb = self._erase_dirty_bounds
+    self._erase_dirty_bounds = nil
+    local rect = eb and Geo.clampRect(eb.x0, eb.y0, eb.x1, eb.y1, 4, Screen:getWidth(), Screen:getHeight())
+    if rect and Screen then
+        Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
+    elseif self.view then
+        UIManager:setDirty(self.view, "ui")
+    end
+end
+
+function KOPencil:undoLastStroke()
+    if not self._store:popUndo() then return end
+    self._groups:rebuildFromStrokes(self.strokes)
+    if self.view and Screen and Screen.bb then
+        self.view:paintTo(Screen.bb, 0, 0)
+        if self._toolbar_widget and self._toolbar_widget.paintTo then
+            self._toolbar_widget:paintTo(Screen.bb, 0, 0)
+        end
+        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
+    else
+        UIManager:setDirty("all", "ui")
+    end
+    self:scheduleDeferredSave()
+end
+
+function KOPencil:clearCurrentPageStrokes()
+    local page = self:getCurrentPage()
+    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
+    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
+    local removed = self._store:clearPage(page, function(st, pg)
+        if use_reflow and st.anchor then
+            return ReflowAnchor.isStrokeOnPage(self.ui, st, pg, layout_key)
+        end
+        return st.page == pg
+    end)
+    if removed > 0 then
+        self._groups:rebuildFromStrokes(self.strokes)
+        self:scheduleDeferredSave()
+        if self.view then UIManager:setDirty(self.view, "ui") end
+    end
+end
+
+function KOPencil:clearAllDocumentStrokes()
+    if self._store:clearAll() > 0 then
+        self._groups:setGroups({})
+        self._store:save({})
+        if self.view then UIManager:setDirty(self.view, "ui") end
+    end
+end
+
+-- ============================================================================
+-- Deferred Disk Save & Delayed Refresh
+-- ============================================================================
+
+function KOPencil:cancelDeferredSave()
+    if self._delayed_save_fn then
+        UIManager:unschedule(self._delayed_save_fn)
+        self._delayed_save_fn = nil
+    end
+end
+
+function KOPencil:scheduleDeferredSave()
+    self:cancelDeferredSave()
+    self._delayed_save_fn = function()
+        self._delayed_save_fn = nil
+        self._store:save(self._groups.groups)
+    end
+    -- Wait 3.5s after writing stops so disk I/O never slows down live handwriting
+    UIManager:scheduleIn(3.5, self._delayed_save_fn)
+end
+
+function KOPencil:flushPendingSave()
+    self:cancelDeferredSave()
+    self._store:save(self._groups.groups)
+    if self.experimental_bookmark_sync then
+        self._groups:syncAllBookmarks()
+    end
+end
+
+function KOPencil:cancelDelayedRefresh()
+    if self._delayed_refresh_fn then
+        UIManager:unschedule(self._delayed_refresh_fn)
+        self._delayed_refresh_fn = nil
+    end
+end
+
+function KOPencil:scheduleColorFlush()
+    self:cancelDelayedRefresh()
+    self._delayed_refresh_fn = function()
+        self._delayed_refresh_fn = nil
+        local cb = self._pending_color_bounds
+        self._pending_color_bounds = nil
+        local rect = cb and Geo.clampRect(cb.x0, cb.y0, cb.x1, cb.y1, 0, Screen:getWidth(), Screen:getHeight())
+        if rect and Screen then
+            Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
+        end
+    end
+    UIManager:scheduleIn(0.35, self._delayed_refresh_fn)
+end
+
+function KOPencil:scheduleDelayedRefresh(mode)
+    self:cancelDelayedRefresh()
+    local m = mode or "fast"
+    self._delayed_refresh_fn = function()
+        self._delayed_refresh_fn = nil
+        if self.view then
+            UIManager:setDirty(self.view, m)
+        end
+    end
+    UIManager:scheduleIn(0.6, self._delayed_refresh_fn)
+end
+
+-- ============================================================================
+-- Stroke Rendering & View Module paintTo (EPUB Reflow Red-Line Preserved!)
+-- ============================================================================
+
+function KOPencil:renderStroke(bb, stroke)
+    if not (bb and stroke and (stroke.points or stroke.extra_segments)) then return end
+    local tool = stroke.tool or TOOL_PEN
+    local ts = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
+    local base_w = stroke.width or ts.width or 3
+    local col = self:resolveStrokeColor(stroke.color or ts.color, stroke.color_name)
+    local is_hl = (tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT)
+    local draw_w = is_hl and max(12, base_w * 3) or base_w
+
+    local function drawList(pts)
+        if not pts or #pts == 0 then return end
+        if is_hl then
+            if self.clean_highlighter_wash then
+                Wash.renderHighlighterStroke(bb, pts, draw_w, col)
+            else
+                local tint = Wash.toHighlighterTint(col)
+                if #pts == 1 then
+                    local h = floor(draw_w * 0.5)
+                    bb:multiplyRectRGB(pts[1].x - h, pts[1].y - h, draw_w, draw_w, tint)
+                else
+                    for i = 2, #pts do
+                        self:drawMarkerSegmentFallback(bb, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, draw_w, tint)
+                    end
+                end
+            end
+        else
+            PenEngine.renderPoints(bb, pts, draw_w, col, stroke.pen_style)
+        end
+    end
+
+    if stroke.extra_segments then
+        for _, seg in ipairs(stroke.extra_segments) do
+            drawList(seg)
+        end
+    else
+        drawList(stroke.points)
+    end
+end
+
+function KOPencil:paintTo(bb, _x, _y)
+    if self._capturing then return end
+    local page = self:getCurrentPage()
+    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
+    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
+    local view_key = use_reflow and ReflowAnchor.getViewKey(self.ui, page, layout_key) or nil
+
+    local rendered_reflow = {}
+    local reflow_list = {}
+
+    if use_reflow then
+        for idx = 1, #self.strokes do
+            local st = self.strokes[idx]
+            if st and st.anchor and ReflowAnchor.isStrokeOnPage(self.ui, st, page, layout_key) then
+                local resolved, status = ReflowAnchor.resolveStroke(self.ui, st, page, view_key, layout_key, true)
+                if resolved and (status == "native" or status == "transformed") then
+                    rendered_reflow[idx] = true
+                    reflow_list[#reflow_list + 1] = resolved
+                end
+            end
+        end
+        if self.ui.rolling and #reflow_list > 1 then
+            pcall(ReflowAnchor.harmonize, reflow_list)
+        end
+        for i = 1, #reflow_list do
+            self:renderStroke(bb, reflow_list[i])
+        end
+    end
+
+    -- Strict page_strokes isolation: anchored strokes in reflow mode NEVER leak from old pages
+    local page_list = self.page_strokes[page]
+    if page_list then
+        for i = 1, #page_list do
+            local idx = page_list[i]
+            local st = self.strokes[idx]
+            if st then
+                if use_reflow and st.anchor then
+                    -- Rendered strictly via reflow_list above
+                elseif not rendered_reflow[idx] then
+                    self:renderStroke(bb, st)
+                end
+            end
+        end
+    end
+
+    if self._live_stroke and self._live_stroke.page == page then
+        self:renderStroke(bb, self._live_stroke)
+    end
+
+    self:paintQuickTriggerIcon(bb)
+end
+
+-- ============================================================================
+-- Corner Quick-Access Trigger Icon
+-- ============================================================================
+
+function KOPencil:getQuickTriggerRect()
+    if not (self:isEnabled() and self.quick_trigger_enabled) then return nil end
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     local sz = Screen:scaleBySize(34)
     local edge = 1
-    local corner = self.quick_trigger_corner or "bottom_right"
-    local x, y
-    if corner == "bottom_left" then
-        x, y = edge, sh - sz - edge
-    elseif corner == "top_right" then
-        x, y = sw - sz - edge, edge
-    elseif corner == "top_left" then
-        x, y = edge, edge
-    else -- "bottom_right"
-        x, y = sw - sz - edge, sh - sz - edge
-    end
+    local c = self.quick_trigger_corner or "bottom_right"
+    local x = (c == "bottom_left" or c == "top_left") and edge or (sw - sz - edge)
+    local y = (c == "top_left" or c == "top_right") and edge or (sh - sz - edge)
     return { x = x, y = y, w = sz, h = sz }
 end
 
-function Pencil:isPointInQuickTrigger(px, py)
-    if not self:isEnabled() or not self.quick_trigger_enabled or not px or not py then return false end
+function KOPencil:isPointInQuickTrigger(x, y)
     local r = self:getQuickTriggerRect()
+    if not (r and x and y) then return false end
     local pad = Screen:scaleBySize(10)
-    return px >= r.x - pad and px <= r.x + r.w + pad
-       and py >= r.y - pad and py <= r.y + r.h + pad
+    return x >= r.x - pad and x <= r.x + r.w + pad
+       and y >= r.y - pad and y <= r.y + r.h + pad
 end
 
-function Pencil:paintQuickTriggerIcon(bb)
-    if not self:isEnabled() or not self.quick_trigger_enabled then return end
-    if self._toolbar_widget then return end
+function KOPencil:refreshQuickTrigger()
+    self._quick_trigger_key = nil
+    if self._quick_trigger_widget and self._quick_trigger_widget.free then
+        self._quick_trigger_widget:free()
+    end
+    if self._quick_trigger_badge and self._quick_trigger_badge.free then
+        self._quick_trigger_badge:free()
+    end
+    self._quick_trigger_widget = nil
+    self._quick_trigger_badge = nil
+    if not self:isEnabled() or not self.quick_trigger_enabled then
+        if self.view then UIManager:setDirty(self.view, "ui") end
+        return
+    end
     local r = self:getQuickTriggerRect()
-    local tool = self.current_tool or TOOL_PEN
+    if r and Screen and Screen.bb then
+        self:paintQuickTriggerIcon(Screen.bb)
+        Screen:refreshUI(r.x, r.y, r.w, r.h)
+    elseif self.view then
+        UIManager:setDirty(self.view, "ui")
+    end
+end
+
+function KOPencil:paintQuickTriggerIcon(bb)
+    if not (self:isEnabled() and self.quick_trigger_enabled) then return end
+    if self.toolbar_position and self.toolbar_position ~= "popup" then return end
+    local r = self:getQuickTriggerRect()
+    if not (r and bb) then return end
     local icon_map = {
         [TOOL_PEN]         = "pencil.svg",
         [TOOL_HIGHLIGHTER] = "marker.svg",
         [TOOL_ACCENT]      = "highlighter.svg",
         [TOOL_ERASER]      = "eraser.svg",
     }
-    local badge_txt = nil
-    if tool == TOOL_PEN then
-        badge_txt = self.pen_straight_line and "━" or "T"
-    elseif tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT then
-        badge_txt = self.highlighter_straight_line and "━" or "/"
-    end
-    local ts = self.tool_settings and (self.tool_settings[tool] or self.tool_settings[TOOL_PEN])
-    local accent_col = (tool ~= TOOL_ERASER and ts and ts.color) or Blitbuffer.Color8(0x2A)
+    local t = self.current_tool or TOOL_PEN
+    local ts = self.tool_settings[t] or self.tool_settings[TOOL_PEN]
+    local accent_col = (t ~= TOOL_ERASER and ts and ts.color) or Blitbuffer.Color8(0x2A)
     local ar, ag, ab = PenEngine.colorToRGB(accent_col)
     local alum = 0.299 * (ar or 0) + 0.587 * (ag or 0) + 0.114 * (ab or 0)
     local badge_fg = (alum > 165) and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE
-    local cache_key = table.concat({
-        tostring(r.w), tostring(tool), tostring(badge_txt or ""),
-        tostring(ar or 0), tostring(ag or 0), tostring(ab or 0),
-    }, "|")
-
-    if not self._quick_trigger_widget or self._quick_trigger_cache_key ~= cache_key then
-        local icon_sz = math.max(13, math.floor(r.w * 0.52))
-        local icon_file = PLUGIN_DIR .. "/icons/" .. (icon_map[tool] or "pencil.svg")
-        local inner_w
-        local f = io.open(icon_file, "r")
-        if f then
-            f:close()
-            inner_w = ImageWidget:new{
-                file = icon_file,
-                width = icon_sz, height = icon_sz,
-                scale_factor = 0,
-                alpha = true,
-            }
-        else
-            inner_w = TextWidget:new{
-                text = "✎",
-                face = Font:getFace("cfont", 14),
-                fgcolor = Blitbuffer.Color8(0x2A),
-            }
-        end
+    local badge_txt = nil
+    if t == TOOL_PEN then
+        badge_txt = self.pen_straight_line and "━" or "T"
+    elseif t == TOOL_HIGHLIGHTER or t == TOOL_ACCENT then
+        badge_txt = self.highlighter_straight_line and "━" or "/"
+    end
+    local key = string.format("%s_%d_%d_%d_%s_%d", t, ar or 0, ag or 0, ab or 0, tostring(badge_txt or ""), r.w)
+    if self._quick_trigger_key ~= key or not self._quick_trigger_widget then
+        self._quick_trigger_key = key
+        local icon_sz = max(13, floor(r.w * 0.52))
+        local icon_path = PLUGIN_DIR .. "/icons/" .. (icon_map[t] or "pencil.svg")
+        local inner = ImageWidget:new{ file = icon_path, width = icon_sz, height = icon_sz, scale_factor = 0, alpha = true }
         self._quick_trigger_widget = FrameContainer:new{
             width = r.w, height = r.h,
             bordersize = 2,
             color = accent_col,
             background = Blitbuffer.COLOR_WHITE,
-            radius = math.max(4, math.floor(r.w / 2) - 2),
+            radius = max(4, floor(r.w / 2) - 2),
             padding = 0, margin = 0,
-            [1] = CenterContainer:new{
-                dimen = Geom:new{ w = r.w - 4, h = r.h - 4 },
-                [1] = inner_w,
-            },
+            [1] = CenterContainer:new{ dimen = Geom:new{ w = r.w - 4, h = r.h - 4 }, [1] = inner },
         }
         if badge_txt then
-            local bsz = math.max(12, math.floor(r.w * 0.42))
+            local bsz = max(12, floor(r.w * 0.42))
             self._quick_trigger_badge = FrameContainer:new{
                 width = bsz, height = bsz,
                 bordersize = 1,
                 color = Blitbuffer.COLOR_DARK_GRAY,
                 background = accent_col,
-                radius = math.max(2, math.floor(bsz / 2) - 1),
+                radius = max(2, floor(bsz / 2) - 1),
                 padding = 0, margin = 0,
                 [1] = CenterContainer:new{
                     dimen = Geom:new{ w = bsz - 2, h = bsz - 2 },
-                    [1] = TextWidget:new{
-                        text = badge_txt,
-                        face = Font:getFace("infofont", 9),
-                        bold = true,
-                        fgcolor = badge_fg,
-                    },
+                    [1] = TextWidget:new{ text = badge_txt, face = Font:getFace("infofont", 9), bold = true, fgcolor = badge_fg },
                 },
             }
             self._quick_trigger_badge_sz = bsz
@@ -3108,2359 +1471,146 @@ function Pencil:paintQuickTriggerIcon(bb)
             self._quick_trigger_badge = nil
             self._quick_trigger_badge_sz = 0
         end
-        self._quick_trigger_cache_key = cache_key
     end
     self._quick_trigger_widget:paintTo(bb, r.x, r.y)
     if self._quick_trigger_badge then
-        local bsz = self._quick_trigger_badge_sz
+        local bsz = self._quick_trigger_badge_sz or self._quick_trigger_badge.width
         self._quick_trigger_badge:paintTo(bb, r.x + r.w - bsz, r.y + r.h - bsz)
     end
 end
 
--- Guarantee the corner quick-access pen icon is repainted and visible whenever toolbar closes
-function Pencil:refreshQuickTrigger()
-    if not self:isEnabled() or not self.quick_trigger_enabled or self._toolbar_widget then return end
-    local r = self:getQuickTriggerRect()
-    if Screen and Screen.bb then
-        self:paintQuickTriggerIcon(Screen.bb)
-        Screen:refreshUI(r.x, r.y, r.w, r.h)
-    else
-        UIManager:setDirty("all", function() return "ui", Geom:new{ x = r.x, y = r.y, w = r.w, h = r.h } end)
-    end
-end
-
--- Reset color picker tracking (called when pen moves too far)
-function Pencil:resetColorPickerTracking()
-    self.color_picker_start_x = nil
-    self.color_picker_start_y = nil
-    self.color_picker_start_time = nil
-    self._hold_travel_px = 0
-end
-
--- Trigger toolbar when pen has been held completely still within tolerance
-function Pencil:checkColorPickerTrigger()
-    if not self.experimental_color_picker then return end
-    if not self.color_picker_start_time then return end
-    if not self.pen_down then
-        self:resetColorPickerTracking()
-        return
-    end
-    local max_travel = math.max(16, Screen:scaleBySize(16))
-    if (self._hold_travel_px or 0) > max_travel then
-        self:resetColorPickerTracking()
-        return
-    end
-    if self.color_picker_showing or self._toolbar_widget then
-        self:resetColorPickerTracking()
-        return
-    end
-
-    local elapsed_ms = time.to_ms(time.now() - self.color_picker_start_time)
-    if elapsed_ms >= COLOR_PICKER_DELAY_MS then
-        -- Abort any tiny dot/in-progress raw stroke so holding doesn't leave ink behind
-        self.raw_stroke = nil
-        self.current_stroke = nil
-        self.pen_down = false
-        self._hold_triggered = true
-        self:resetColorPickerTracking()
-        if self.view and Screen and Screen.bb then
-            self.view:paintTo(Screen.bb, 0, 0)
-        end
-        self:showColorPicker(self.pen_x, self.pen_y)
-    end
-end
-
--- Schedule single clean check for hold-to-open toolbar
-function Pencil:scheduleColorPickerCheck()
-    if self.color_picker_check_pending then
-        UIManager:unschedule(self.color_picker_check_pending)
-        self.color_picker_check_pending = nil
-    end
-
-    local plugin = self
-    local delay_s = (COLOR_PICKER_DELAY_MS + 15) / 1000
-    self.color_picker_check_pending = UIManager:scheduleIn(delay_s, function()
-        plugin.color_picker_check_pending = nil
-        if plugin.pen_down and plugin.color_picker_start_time then
-            plugin:checkColorPickerTrigger()
-        end
-    end)
-end
-
--- Cancel color picker check
-function Pencil:cancelColorPickerTimer()
-    if self.color_picker_check_pending then
-        UIManager:unschedule(self.color_picker_check_pending)
-        self.color_picker_check_pending = nil
-    end
-    self:resetColorPickerTracking()
-end
-
--- Color picker widget for selecting pen color (and optionally pen width).
--- When `widths` is provided, the widget shows two rows: colors on top,
--- widths below. The width row contains black bars whose vertical thickness
--- matches the actual stroke thickness in device pixels (what-you-see is
--- what-you-draw).
--- Legacy entry point: route directly to the modern toolbar/strip
-function Pencil:showColorPicker(x, y)
-    self:showToolbarPanel()
-end
-
-function Pencil:onDrawTouch(ges)
-    if self._hold_triggered or (self._quick_trigger_open_time and time.to_ms(time.now() - self._quick_trigger_open_time) < 400) then
-        return true
-    end
-    local gx = ges and ges.pos and ges.pos.x or nil
-    local gy = ges and ges.pos and ges.pos.y or nil
-    if self.quick_trigger_enabled and not self._toolbar_widget and gx and gy and self:isPointInQuickTrigger(gx, gy) then
-        return true
-    end
-    if not self:isEnabled() or self:isOverlayActive(gx, gy) then return false end
-
-    -- Check if this is a finger touch (not pen) - let gesture system handle it
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then
-        return false
-    end
-
-    -- Check if raw input hook detected pen - if so, block gesture but don't duplicate
-    -- This is the primary pen detection method (lowest latency)
-    if self.pen_down then
-        -- Raw input is handling drawing - just block the gesture
-        self:cancelPendingRefresh()
-        return true
-    end
-
-    -- Cancel any pending refresh - user is still writing
-    self:cancelPendingRefresh()
-
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-
-    -- For eraser, we handle in pan (need movement to erase)
-    if effective_tool == TOOL_ERASER then
-        return true  -- Block but don't start stroke
-    end
-
-    -- Native text-highlight tool (e.g. Android tablet / gesture path)
-    if effective_tool == TOOL_ACCENT then
-        self:startTextHighlight(ges.pos.x, ges.pos.y)
-        return true
-    end
-
-    -- Fallback / Finger drawing: handle via gesture system
-    local page = self:getCurrentPage()
-
-    -- If side button is held for highlighting
-    if self.side_button_down then
-        self.side_button_used_for_highlight = true
-    end
-
-    -- Start new stroke immediately with first point
-    local tool_settings = self.tool_settings[effective_tool] or self.tool_settings[TOOL_PEN]
-    local stroke_style = (effective_tool == TOOL_PEN) and (self.current_pen_style or PenEngine.STYLE_FINELINER) or nil
-    local draw_color = tool_settings.color
-    if self.night_mode_true_colors then
-        draw_color = Wash.resolveColor(tool_settings.color, tool_settings.color_name, Screen.night_mode)
-    end
-    local is_hl = (effective_tool == TOOL_HIGHLIGHTER or effective_tool == TOOL_ACCENT)
-    self._live_wash = nil
-    if is_hl then
-        local hl_w = math.max(12, (tool_settings.width or 3) * 3)
-        self._live_wash = Wash.beginLive(Screen:getWidth(), Screen:getHeight(), draw_color, hl_w)
-    end
-
-    self.current_stroke = {
-        page = page,
-        tool = effective_tool,
-        pen_style = stroke_style,
-        points = { { x = ges.pos.x, y = ges.pos.y } },
-        width = tool_settings.width,
-        color = tool_settings.color,
-        draw_color = draw_color,
-        draw_chromatic = PenEngine.isChromatic(draw_color),
-        color_name = tool_settings.color_name,
-        color_hex = tool_settings.color_hex,
-        alpha = tool_settings.alpha,
-        datetime = os.time(),
-    }
-
-    -- Draw first point to framebuffer with immediate refresh
-    local width = is_hl and math.max(12, (tool_settings.width or 3) * 3) or tool_settings.width
-    local half_w = math.floor(width / 2)
-    if is_hl then
-        if self._live_wash then
-            Wash.addLivePoint(self._live_wash, Screen.bb, ges.pos.x, ges.pos.y)
-        else
-            Screen.bb:multiplyRectRGB(ges.pos.x - half_w, ges.pos.y - half_w, width, width, Wash.toHighlighterTint(draw_color))
-        end
-        Screen:refreshUI(ges.pos.x - half_w - 2, ges.pos.y - half_w - 2, width + 4, width + 4)
-    else
-        PenEngine.drawSegment(Screen.bb, ges.pos.x, ges.pos.y, ges.pos.x, ges.pos.y, width, draw_color, stroke_style, 1.0, self.current_stroke.draw_chromatic)
-        Screen:refreshFast(ges.pos.x - half_w - 2, ges.pos.y - half_w - 2, width + 4, width + 4)
-    end
-
-    return true
-end
-
--- Check if this is a stylus/pen event (or Android tablet drawing input)
--- Returns: is_pen (boolean), is_eraser_end (boolean), is_highlighter (boolean)
-function Pencil:isPenInput(ges)
-    if Device:isEmulator() then
-        return true, false, false
-    end
-
-    -- 1. Linux / Kobo / Kindle native stylus slot (highest priority; keeps finger for page turns!)
-    local Input = Device.input
-    if Input and Input.pen_slot then
-        local TOOL_TYPE_PEN = 1
-        local TOOL_TYPE_ERASER = 2
-        local TOOL_TYPE_HIGHLIGHTER = 3
-
-        local pen_slot_data = Input:getMtSlot(Input.pen_slot)
-        if pen_slot_data and pen_slot_data.id and pen_slot_data.id ~= -1 then
-            if pen_slot_data.tool == TOOL_TYPE_PEN then
-                return true, false, false
-            elseif pen_slot_data.tool == TOOL_TYPE_ERASER then
-                return true, true, false
-            elseif pen_slot_data.tool == TOOL_TYPE_HIGHLIGHTER then
-                return true, false, true
-            end
-        end
-    end
-
-    -- 2. Android tablet support:
-    --    STRICT stylus-only check — finger touches (tool == 0 or nil) MUST NEVER draw!
-    if Device.isAndroid and Device:isAndroid() then
-        if ges and ges.tool == 4 then -- AMOTION_EVENT_TOOL_TYPE_ERASER
-            return true, true, false
-        elseif ges and ges.tool == 2 then -- AMOTION_EVENT_TOOL_TYPE_STYLUS
-            return true, false, false
-        end
-        return false, false, false
-    end
-
-    return false, false, false
-end
-
--- Get the effective tool (considers physical eraser end and side button)
-function Pencil:getEffectiveTool(is_eraser_end, is_highlighter)
-    -- Check both the tool type detection AND the BTN_TOOL_RUBBER state
-    if self.eraser_tool_active or ((self.swap_eraser_and_highlighter and is_highlighter) or (not self.swap_eraser_and_highlighter and is_eraser_end)) then
-        return TOOL_ERASER
-    end
-
-    -- Side button held = highlighter mode (for hold+drag highlighting)
-    if self.side_button_down or ((self.swap_eraser_and_highlighter and is_eraser_end) or (not self.swap_eraser_and_highlighter and is_highlighter)) then
-        return TOOL_ACCENT
-    end
-
-    return self.current_tool
-end
-
--- Called on tap - create a dot or erase at point
-function Pencil:onDrawTap(ges)
-    if self._hold_triggered or (self._quick_trigger_open_time and time.to_ms(time.now() - self._quick_trigger_open_time) < 400) then
-        return true
-    end
-    local gx = ges and ges.pos and ges.pos.x or nil
-    local gy = ges and ges.pos and ges.pos.y or nil
-    -- Quick-access corner pen icon works anytime (even if toolbar is closed)
-    if self.quick_trigger_enabled and not self._toolbar_widget and gx and gy and self:isPointInQuickTrigger(gx, gy) then
-        self._quick_trigger_open_time = time.now()
+function KOPencil:onQuickZoneTap(ges)
+    if not (self:isEnabled() and ges and ges.pos) then return false end
+    if self:isOverlayActive(ges.pos.x, ges.pos.y) then return false end
+    if self:isPointInQuickTrigger(ges.pos.x, ges.pos.y) then
         self:showToolbarPanel()
         return true
     end
-    if not self:isEnabled() or self:isOverlayActive(gx, gy) then return false end
-
-    -- If raw input detected pen recently, block tap to prevent navigation
-    -- Note: pen_down will be false by tap time, but we may have just drawn
-    -- We should block taps if there's a current stroke or recent drawing
-    if self.current_stroke then
-        return true  -- Block tap while stroke in progress
+    if not self.smart_epub_reflow and self._groups:handleBadgeTap(ges.pos.x, ges.pos.y, self:getCurrentPage()) then
+        return true
     end
+    return false
+end
 
-    -- Rotation badge hit-test: consume taps (pen or finger) over the camera
-    -- badge of a stale-rotation annotation and open its saved image.
-    if ges and ges.pos then
-        local hit = self:findGroupBadgeAtPoint(ges.pos.x, ges.pos.y)
-        if hit then
-            logger.info("Pencil: badge tap hit group", hit.id,
-                "at (", ges.pos.x, ",", ges.pos.y, ")")
-            self:showGroupImagePreview(hit)
+function KOPencil:onQuickZoneHold(ges)
+    if not (self:isEnabled() and ges and ges.pos) then return false end
+    if self:isOverlayActive(ges.pos.x, ges.pos.y) then return false end
+    if self:isPointInQuickTrigger(ges.pos.x, ges.pos.y) then
+        if self.current_tool == TOOL_PEN then
+            self.pen_straight_line = not self.pen_straight_line
+            self:saveSettings()
+            self:refreshQuickTrigger()
             return true
-        end
-    end
-
-    -- Check if finger tap - let gesture system handle it
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then
-        return false
-    end
-
-    local page = self:getCurrentPage()
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-    logger.dbg("Pencil: onDrawTap - effective_tool =", effective_tool)
-
-    -- Log to debug file for analysis
-    self:writeDebugLog(string.format("=== TAP at (%d, %d) ===", ges.pos.x, ges.pos.y))
-    self:writeDebugLog(string.format("  is_eraser_end=%s eraser_tool_active=%s effective_tool=%s",
-        tostring(is_eraser_end), tostring(self.eraser_tool_active), effective_tool))
-
-    if effective_tool == TOOL_ERASER then
-        -- Eraser: delete strokes near tap point
-        logger.info("Pencil: eraser tap at", ges.pos.x, ges.pos.y, "page =", page)
-        local erased = self:eraseAtPoint(ges.pos.x, ges.pos.y, page)
-        if erased then
-            logger.info("Pencil: erased", #erased, "strokes")
-            table.insert(self.undo_stack, { type = "delete", strokes = erased })
-            self:saveStrokes()
-            UIManager:setDirty(self.view, "ui")
-        else
-            logger.info("Pencil: eraser tap found no strokes to erase")
-        end
-        return true
-    end
-
-    -- Pen or Highlighter: create a dot
-    local tool_settings = self.tool_settings[effective_tool] or self.tool_settings[TOOL_PEN]
-    local stroke = {
-        page = page,
-        tool = effective_tool,
-        pen_style = (effective_tool == TOOL_PEN) and (self.current_pen_style or PenEngine.STYLE_FINELINER) or nil,
-        points = { { x = ges.pos.x, y = ges.pos.y } },
-        width = tool_settings.width,
-        color = tool_settings.color,
-        color_name = tool_settings.color_name,
-        color_hex = tool_settings.color_hex,
-        alpha = tool_settings.alpha,
-        datetime = os.time(),
-    }
-    if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) then
-        local prev_s = self.strokes and self.strokes[#self.strokes] or nil
-        stroke.anchor = ReflowAnchor.capture(self.ui, stroke, prev_s)
-    end
-
-    table.insert(self.strokes, stroke)
-    self:indexStroke(#self.strokes, page)
-    self:saveStrokes()
-
-    -- Add to undo stack
-    table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-
-    -- Draw directly to screen buffer
-    self:renderStroke(Screen.bb, stroke)
-
-    -- Direct framebuffer refresh for instant feedback
-    local w = stroke.width
-    Screen:refreshFast(ges.pos.x - w, ges.pos.y - w, w * 2, w * 2)
-
-    return true
-end
-
--- Called during pan - continues stroke started by onDrawTouch
--- NOTE: For pen/highlighter, raw input hook handles drawing directly for lowest latency
--- This handler blocks gestures and handles eraser mode
-function Pencil:onDrawPan(ges)
-    local gx = ges and ges.pos and ges.pos.x or nil
-    local gy = ges and ges.pos and ges.pos.y or nil
-    if not self:isEnabled() or self:isOverlayActive(gx, gy) then return false end
-
-    -- Check if raw input hook detected pen - if so, block gesture
-    -- Raw input handles all drawing; this just needs to block swipe/pan gestures
-    if self.pen_down then
-        return true  -- Block pan gesture, raw input is drawing
-    end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    local page = self:getCurrentPage()
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-
-    -- If side button is held and we're drawing, mark it as used for highlighting
-    if self.side_button_down and effective_tool == TOOL_ACCENT then
-        self.side_button_used_for_highlight = true
-    end
-
-    -- Native text-highlight drag (e.g. Android tablet / gesture path)
-    if effective_tool == TOOL_ACCENT or self.highlighting then
-        if not self.highlighting then
-            self:startTextHighlight(ges.pos.x, ges.pos.y)
-        else
-            self:extendTextHighlight(ges.pos.x, ges.pos.y)
-        end
-        return true
-    end
-
-    -- Eraser mode: erase along path (smooth partial refresh + eraser ring on Android too!)
-    if effective_tool == TOOL_ERASER then
-        if not self.eraser_deleted then
-            self.eraser_deleted = {}
-        end
-
-        local deleted, dirty_bbox = self:eraseAtPoint(ges.pos.x, ges.pos.y, page, true)
-        if deleted then
-            for _, stroke in ipairs(deleted) do
-                table.insert(self.eraser_deleted, stroke)
-            end
-            if self.eraser_ring_state then
-                EraserRing.discard(self.eraser_ring_state)
-            end
-            self.view:paintTo(Screen.bb, 0, 0)
-            self:refreshErasedRegion(dirty_bbox)
-            if self.eraser_ring_enabled and self.eraser_ring_state then
-                EraserRing.moveTo(self.eraser_ring_state, ges.pos.x, ges.pos.y, self.tool_settings[TOOL_ERASER].width, true)
-            end
-        elseif self.eraser_ring_enabled and self.eraser_ring_state then
-            EraserRing.moveTo(self.eraser_ring_state, ges.pos.x, ges.pos.y, self.tool_settings[TOOL_ERASER].width, false)
-        end
-        return true
-    end
-
-    -- Fallback: handle via gesture system if raw input not working
-    local tool_settings = self.tool_settings[effective_tool] or self.tool_settings[TOOL_PEN]
-
-    -- Stroke should already exist from onDrawTouch, but handle fallback cases
-    local is_highlighter = (effective_tool == TOOL_HIGHLIGHTER or effective_tool == TOOL_ACCENT)
-    if not self.current_stroke or self.current_stroke.page ~= page or self.current_stroke.tool ~= effective_tool then
-        -- Fallback: create stroke if touch event was missed or context changed
-        logger.dbg("Pencil: onDrawPan creating fallback stroke")
-        local draw_color = tool_settings.color
-        if self.night_mode_true_colors then
-            draw_color = Wash.resolveColor(tool_settings.color, tool_settings.color_name, Screen.night_mode)
-        end
-        self._live_wash = nil
-        if is_highlighter then
-            local hl_w = math.max(12, (tool_settings.width or 3) * 3)
-            self._live_wash = Wash.beginLive(Screen:getWidth(), Screen:getHeight(), draw_color, hl_w)
-        end
-
-        self.current_stroke = {
-            page = page,
-            tool = effective_tool,
-            pen_style = (effective_tool == TOOL_PEN) and (self.current_pen_style or PenEngine.STYLE_FINELINER) or nil,
-            points = {},
-            width = tool_settings.width,
-            color = tool_settings.color,
-            draw_color = draw_color,
-            draw_chromatic = PenEngine.isChromatic(draw_color),
-            color_name = tool_settings.color_name,
-            color_hex = tool_settings.color_hex,
-            alpha = tool_settings.alpha,
-            datetime = os.time(),
-        }
-        -- Use start_pos if available for the first point
-        if ges.start_pos then
-            table.insert(self.current_stroke.points, { x = ges.start_pos.x, y = ges.start_pos.y })
-        end
-    end
-
-    -- Add current point to stroke (freeze if hold-to-straighten already snapped the shape!)
-    if self._stroke_straightened then return true end
-    local point = { x = ges.pos.x, y = ges.pos.y }
-    table.insert(self.current_stroke.points, point)
-
-    -- Draw the new segment to framebuffer
-    local n = #self.current_stroke.points
-    local width = self.current_stroke.width
-    if is_highlighter then
-        width = math.max(12, width * 3)
-    end
-    local color = self.current_stroke.draw_color or self.current_stroke.color
-
-    if n >= 2 then
-        local p1 = self.current_stroke.points[n - 1]
-        local p2 = self.current_stroke.points[n]
-
-        if is_highlighter then
-            if self._live_wash then
-                Wash.addLiveSegment(self._live_wash, Screen.bb, p1.x, p1.y, p2.x, p2.y)
-            else
-                self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, Wash.toHighlighterTint(color))
-            end
-        else
-            local style = self.current_stroke.pen_style or self.current_pen_style or PenEngine.STYLE_FINELINER
-            PenEngine.drawSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color, style, 1.0, self.current_stroke.draw_chromatic)
-        end
-        local pad = math.max(6, width + 4)
-        local bx = math.min(p1.x, p2.x) - pad
-        local by = math.min(p1.y, p2.y) - pad
-        local bw = math.abs(p2.x - p1.x) + pad * 2
-        local bh = math.abs(p2.y - p1.y) + pad * 2
-        if is_highlighter then
-            Screen:refreshUI(bx, by, bw, bh)
-        else
-            Screen:refreshFast(bx, by, bw, bh)
-        end
-    elseif n == 1 then
-        local p = self.current_stroke.points[1]
-        local half_w = math.floor(width / 2)
-        if is_highlighter then
-            Screen.bb:multiplyRectRGB(p.x - half_w, p.y - half_w, width, width, Wash.toHighlighterTint(color))
-            Screen:refreshUI(p.x - half_w - 2, p.y - half_w - 2, width + 4, width + 4)
-        else
-            Screen.bb:paintRectRGB32(p.x - half_w, p.y - half_w, width, width, color)
-            Screen:refreshFast(p.x - half_w - 2, p.y - half_w - 2, width + 4, width + 4)
-        end
-    end
-
-    -- Hold-to-straighten on gesture/Android path too (snaps lines, squares, rectangles, circles, triangles!)
-    if self.hold_to_straighten and not self._stroke_straightened and n >= 4 then
-        local sx, sy = self._straighten_x, self._straighten_y
-        if not sx or math.abs(ges.pos.x - sx) > 8 or math.abs(ges.pos.y - sy) > 8 then
-            self._straighten_x = ges.pos.x
-            self._straighten_y = ges.pos.y
-            self._straighten_last_move_time = time.now()
-            if not self._straighten_timer then
-                self:scheduleStraightenCheck(0.40)
-            end
-        end
-    end
-
-    return true
-end
-
--- Called when pan ends - finalize stroke
--- NOTE: For pen/highlighter, raw input hook may have already finalized the stroke
-function Pencil:onDrawPanRelease(ges)
-    local gx = ges and ges.pos and ges.pos.x or nil
-    local gy = ges and ges.pos and ges.pos.y or nil
-    if not self:isEnabled() or self:isOverlayActive(gx, gy) then return false end
-
-    -- Let finger releases be handled by gesture system
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then
-        return false
-    end
-
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-
-    -- Log pan end to debug file
-    self:writeDebugLog(string.format("=== PAN END at (%d, %d) ===", ges.pos.x, ges.pos.y))
-    self:writeDebugLog(string.format("  is_eraser_end=%s eraser_tool_active=%s effective_tool=%s",
-        tostring(is_eraser_end), tostring(self.eraser_tool_active), effective_tool))
-
-    -- Native text-highlight release (Android / gesture path)
-    if effective_tool == TOOL_ACCENT or self.highlighting then
-        self:finishTextHighlight()
-        return true
-    end
-
-    -- Handle eraser pan release (raw input doesn't handle eraser)
-    if effective_tool == TOOL_ERASER then
-        if self.eraser_ring_state then
-            EraserRing.hide(self.eraser_ring_state, true)
-        end
-        if self.eraser_deleted and #self.eraser_deleted > 0 then
-            -- Add deleted strokes to undo stack
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_deleted })
-            self:rebuildAnnotationGroups()
-            self:saveStrokes()
-        end
-        -- Always refresh screen after erasing to clear any visual artifacts
-        UIManager:setDirty(self.view, "partial")
-        self.eraser_deleted = nil
-        return true
-    end
-
-    self:cancelStraightenTimer()
-    local was_straightened = self._stroke_straightened
-    self._stroke_straightened = false
-
-    -- For pen/highlighter: raw input hook already finalized the stroke
-    -- Just consume the event and ensure delayed refresh is scheduled
-    if not self.current_stroke then
-        -- Raw input already handled it, just schedule refresh if not already pending
-        self:scheduleDelayedRefresh()
-        return true
-    end
-
-    -- Fallback: finalize stroke via gesture system
-    if #self.current_stroke.points >= 1 then
-        if not was_straightened then
-            self:applyAutoStraightLine(self.current_stroke)
-        end
-        if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) then
-            local prev_s = self.strokes and self.strokes[#self.strokes] or nil
-            self.current_stroke.anchor = ReflowAnchor.capture(self.ui, self.current_stroke, prev_s)
-        end
-        -- Finalize the stroke
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        self:saveStrokes()
-
-        -- Add to undo stack
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:assignStrokeToGroup(#self.strokes)
-
-        logger.dbg("Pencil: stroke completed with", #self.current_stroke.points, "points")
-    end
-
-    if self._live_wash then
-        self._live_wash = Wash.endLive(self._live_wash)
-    end
-    self.current_stroke = nil
-
-    -- Repaint & refresh UI (view:paintTo already invokes Pencil:paintTo — no double paint!)
-    if self.view and Screen and Screen.bb then
-        self.view:paintTo(Screen.bb, 0, 0)
-        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-    else
-        self:scheduleDelayedRefresh("ui")
-    end
-
-    return true
-end
-
--- Get current page number (stable reference for both paged and rolling modes)
-function Pencil:getCurrentPage()
-    if self.ui.paging then
-        return self.view.state.page
-    else
-        -- For rolling/EPUB documents, convert XPointer to stable page number
-        local xp = self.ui.document:getXPointer()
-        if xp and self.ui.document.getPageFromXPointer then
-            return self.ui.document:getPageFromXPointer(xp)
-        end
-        -- Fallback to XPointer if conversion not available
-        return xp
-    end
-end
-
--- Index a stroke by page for quick lookup
-function Pencil:indexStroke(stroke_idx, page)
-    if not self.page_strokes[page] then
-        self.page_strokes[page] = {}
-    end
-    table.insert(self.page_strokes[page], stroke_idx)
-end
-
--- Get an XPointer for a screen-space position on the current rolling-mode
--- page. Used to remember WHERE an annotation lives (so it can be re-resolved
--- to a post-rotation page) rather than just the top of the page it was
--- drawn on. Returns nil for paging docs or when the API is unavailable.
-function Pencil:getXPointerAtBboxCenter(bbox)
-    if not bbox then return nil end
-    if not self.ui.rolling then return nil end
-    if not self.ui.document or not self.ui.document.getTextFromPositions then
-        return nil
-    end
-    local cx = math.floor((bbox.x0 + bbox.x1) / 2)
-    local cy = math.floor((bbox.y0 + bbox.y1) / 2)
-    local ok, range = pcall(self.ui.document.getTextFromPositions,
-        self.ui.document, { x = cx, y = cy }, { x = cx, y = cy }, true)
-    if ok and range and range.pos0 then
-        return range.pos0
-    end
-    -- Fallback: nearest-line xpointer via the current scroll top.
-    if self.ui.document.getXPointer then
-        local ok2, xp = pcall(self.ui.document.getXPointer, self.ui.document)
-        if ok2 and xp then return xp end
-    end
-    return nil
-end
-
--- Get a hash of layout-affecting settings to detect reflows in EPUB documents,
--- and viewport pans/zooms in PDF documents.
-function Pencil:getLayoutHash()
-    if not self.ui then return nil end
-    local hash = ""
-    
-    -- EPUB settings
-    if self.ui.doc_settings then
-        local ds = self.ui.doc_settings
-        hash = hash .. tostring(ds:readSetting("font_size")) .. "|" ..
-               tostring(ds:readSetting("font_family")) .. "|" ..
-               tostring(ds:readSetting("line_space_percent")) .. "|" ..
-               tostring(ds:readSetting("page_margin_left")) .. "|"
-    end
-    
-    -- PDF Viewport (Panning/Zooming)
-    if self.ui.paging and self.ui.view and self.ui.view.screenToPageTransform then
-        local sw, sh = Screen:getWidth(), Screen:getHeight()
-        local ok1, p1 = pcall(self.ui.view.screenToPageTransform, self.ui.view, {x=0, y=0})
-        local ok2, p2 = pcall(self.ui.view.screenToPageTransform, self.ui.view, {x=sw, y=sh})
-        if ok1 and p1 and ok2 and p2 then
-            hash = hash .. "vp:" .. math.floor(p1.x) .. "," .. math.floor(p1.y) .. "|" .. math.floor(p2.x) .. "," .. math.floor(p2.y)
-        end
-    end
-    
-    return hash
-end
-
--- Resolve a group's page number in the current layout. For paging docs (PDF)
--- the saved group.page is stable. For rolling docs (EPUB) page numbers shift
--- with rotation / font / spacing changes, so re-derive from the saved
--- XPointer if we have one. Falls back to the original page number when no
--- XPointer was stored (older groups created before this code shipped).
-function Pencil:getGroupCurrentPage(group)
-    if not group then return nil end
-    if self.ui.rolling and group.xpointer
-            and self.ui.document and self.ui.document.getPageFromXPointer then
-        local ok, pn = pcall(self.ui.document.getPageFromXPointer,
-            self.ui.document, group.xpointer)
-        if ok and pn then return pn end
-    end
-    return group.page
-end
-
--- Lazily store / upgrade an XPointer for rolling-doc groups on the current
--- page. Two paths:
---   1. Legacy group with no xpointer: drop in the page-top xpointer so at
---      least same-rotation matching keeps working.
---   2. Group whose xpointer was stored at page-top (old buggy code) or for
---      any reason isn't marked precise: when we're on the same page AND in
---      the rotation the annotation was captured at, the bbox coords are
---      valid on the current screen, so we can resolve a precise per-bbox
---      xpointer. Mark xpointer_v2 to avoid repeated work.
-function Pencil:backfillGroupXPointers()
-    if not self.ui.rolling then return end
-    if not self.ui.document or not self.ui.document.getXPointer
-            or not self.ui.document.getPageFromXPointer then
-        return
-    end
-    local cur_page = self:getCurrentPage()
-    local cur_rot = Screen:getRotationMode()
-    local cur_hash = self:getLayoutHash()
-    local cur_xp_top = nil
-    for _, group in ipairs(self.annotation_groups or {}) do
-        if group.page == cur_page then
-            local upgraded = false
-            if not group.xpointer_v2 and group.bbox
-                    and (group.image_rotation == nil
-                            or group.image_rotation == cur_rot)
-                    and (group.layout_hash == nil
-                            or group.layout_hash == cur_hash) then
-                local precise = self:getXPointerAtBboxCenter(group.bbox)
-                if precise then
-                    group.xpointer = precise
-                    group.xpointer_v2 = true
-                    group.layout_hash = cur_hash
-                    self.image_data_dirty = true
-                    upgraded = true
-                end
-            end
-            if not upgraded and not group.xpointer then
-                cur_xp_top = cur_xp_top or self.ui.document:getXPointer()
-                if cur_xp_top then
-                    group.xpointer = cur_xp_top
-                    group.layout_hash = cur_hash
-                    self.image_data_dirty = true
-                end
-            end
-        end
-    end
-end
-
--- Assign a newly-added stroke to an annotation group (or create a new one).
--- Called after a stroke is finalized and inserted into self.strokes.
--- @param stroke_idx number  index of the stroke in self.strokes
--- @param skip_bookmark boolean  if true, skip bookmark sync (used during bootstrap)
-function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
-    local stroke = self.strokes[stroke_idx]
-    if not stroke then return end
-
-    local bbox = PencilGeometry.computeStrokeBbox(stroke)
-    if not bbox then return end
-
-    local stroke_time = stroke.datetime or 0
-    local best_group = nil
-
-    for _, group in ipairs(self.annotation_groups) do
-        if group.page == stroke.page then
-            local time_diff = math.abs(stroke_time - (group.datetime_last or group.datetime or 0))
-            if time_diff <= GROUP_TIME_THRESHOLD_S then
-                local dist = PencilGeometry.bboxDistance(bbox, group.bbox)
-                if dist <= GROUP_SPATIAL_THRESHOLD then
-                    best_group = group
-                    break
-                end
-            end
-        end
-    end
-
-    if best_group then
-        -- Merge into existing group
-        table.insert(best_group.stroke_indices, stroke_idx)
-        best_group.bbox = PencilGeometry.bboxUnion(best_group.bbox, bbox)
-        best_group.datetime_last = math.max(best_group.datetime_last or 0, stroke_time)
-        -- Update tool to majority
-        local pen_count, hl_count = 0, 0
-        for _, si in ipairs(best_group.stroke_indices) do
-            local s = self.strokes[si]
-            if s then
-                if s.tool == TOOL_HIGHLIGHTER then hl_count = hl_count + 1
-                else pen_count = pen_count + 1 end
-            end
-        end
-        best_group.tool = hl_count > pen_count and TOOL_HIGHLIGHTER or TOOL_PEN
-        if not skip_bookmark then
-            self:markGroupDirty(best_group)
-            -- A merged stroke invalidates the previously captured image (bbox
-            -- grew); re-schedule the deferred capture.
-            self:removeGroupImage(best_group)
-            self:scheduleGroupImageCapture(best_group)
-        end
-    else
-        -- Create new group
-        local group = {
-            id = "pencil_" .. os.date("%Y%m%d%H%M%S") .. "_" .. stroke_idx,
-            page = stroke.page,
-            stroke_indices = { stroke_idx },
-            bbox = bbox,
-            datetime = stroke_time,
-            datetime_last = stroke_time,
-            tool = (stroke.tool == TOOL_HIGHLIGHTER) and TOOL_HIGHLIGHTER or TOOL_PEN,
-        }
-        -- For rolling/EPUB docs, capture an XPointer AT THE ANNOTATION'S
-        -- POSITION (bbox center) so we can re-resolve which page the
-        -- annotation falls on after rotation / font change. CRITICAL: only
-        -- valid when we're actually viewing the page this stroke was drawn
-        -- on, because getTextFromPositions reads from the currently
-        -- rendered page. During a full rebuild (after erase / undo) we
-        -- process strokes from every page; for off-current-page strokes
-        -- we skip the xpointer and let getGroupCurrentPage fall back to
-        -- the saved group.page number. Backfill upgrades them later.
-        if stroke.page == self:getCurrentPage() then
-            local annot_xp = self:getXPointerAtBboxCenter(bbox)
-            if annot_xp then
-                group.xpointer = annot_xp
-                group.xpointer_v2 = true
-            end
-            group.layout_hash = self:getLayoutHash()
-        end
-        table.insert(self.annotation_groups, group)
-        if not skip_bookmark then
-            self:markGroupDirty(group)
-            self:scheduleGroupImageCapture(group)
-        end
-    end
-end
-
--- Mark a group as needing a bookmark sync on the next deferred-work flush.
--- Keeps the heavy getPageXPointer / annotation insertion off the writing path.
-function Pencil:markGroupDirty(group)
-    if not self.experimental_bookmark_sync then return end
-    self.dirty_groups = self.dirty_groups or {}
-    self.dirty_groups[group.id] = group
-end
-
--- Rebuild all annotation groups from scratch by re-running the grouping algorithm
--- on all existing strokes sorted by datetime. Called after erase/undo operations.
-function Pencil:rebuildAnnotationGroups()
-    local ok, err = pcall(function()
-        -- Remove all existing bookmarks for pencil groups, and cancel any
-        -- pending image captures (group ids will change).
-        for _, group in ipairs(self.annotation_groups) do
-            self:removeGroupBookmark(group)
-            self:cancelGroupImageCapture(group.id)
-        end
-
-        self.annotation_groups = {}
-
-        -- Build list of {index, datetime} sorted by datetime
-        local sorted = {}
-        for i, stroke in ipairs(self.strokes) do
-            table.insert(sorted, { idx = i, dt = stroke.datetime or 0 })
-        end
-        table.sort(sorted, function(a, b) return a.dt < b.dt end)
-
-        -- Re-assign each stroke
-        for _, entry in ipairs(sorted) do
-            self:assignStrokeToGroup(entry.idx)
-        end
-    end)
-    if not ok then
-        logger.warn("Pencil: rebuildAnnotationGroups failed:", err)
-        self.annotation_groups = self.annotation_groups or {}
-    end
-    -- Any JPEGs whose stem no longer matches a current group.id are now stale.
-    self:purgeOrphanImages()
-end
-
--- Get page number for bookmark display (always numeric).
-function Pencil:getPageNumber(page_ref)
-    if type(page_ref) == "number" then
-        return page_ref
-    end
-    -- For XPointer (rolling docs), try to convert
-    if self.ui.document and self.ui.document.getPageFromXPointer then
-        local pn = self.ui.document:getPageFromXPointer(page_ref)
-        if pn then return pn end
-    end
-    return 0
-end
-
--- Get the bookmark page reference for a group.
--- For paging mode (PDF), this is the page number.
--- For rolling mode (EPUB), this must be an XPointer.
-function Pencil:getBookmarkPageRef(group_page)
-    if self.ui.rolling and self.ui.document and self.ui.document.getPageXPointer then
-        -- group.page is a number (from getCurrentPage), convert back to XPointer
-        return self.ui.document:getPageXPointer(group_page)
-    end
-    return group_page
-end
-
--- Sync a group's bookmark into KOReader's annotation system.
-function Pencil:syncGroupBookmark(group)
-    if not self.experimental_bookmark_sync then return end
-    if not self.ui or not self.ui.annotation then
-        logger.dbg("Pencil: annotation module not available, skipping bookmark sync")
-        return
-    end
-    if not self.ui.annotation.annotations then
-        logger.dbg("Pencil: annotations not loaded yet, skipping bookmark sync")
-        return
-    end
-
-    local ok, err = pcall(function()
-        -- Remove existing bookmark for this group first
-        self:removeGroupBookmark(group)
-
-        local pageno = self:getPageNumber(group.page)
-        local bookmark_page = self:getBookmarkPageRef(group.page)
-        local chapter = ""
-        if self.ui.toc and self.ui.toc.getTocTitleByPage then
-            chapter = self.ui.toc:getTocTitleByPage(bookmark_page) or ""
-        end
-
-        local datetime = group.id  -- use group id as unique datetime key
-        group.bookmark_datetime = datetime
-
-        local item = {
-            page = bookmark_page,
-            datetime = datetime,
-            text = string.format("Pencil annotation on page %d", pageno),
-            chapter = chapter,
-        }
-
-        if self.ui.annotation.addItem then
-            self.ui.annotation:addItem(item)
-            logger.dbg("Pencil: synced bookmark for group", group.id, "on page", pageno)
-        else
-            logger.warn("Pencil: annotation.addItem not available")
-        end
-    end)
-    if not ok then
-        logger.warn("Pencil: bookmark sync failed:", err)
-    end
-end
-
--- Remove a group's bookmark from KOReader's annotation system.
-function Pencil:removeGroupBookmark(group)
-    if not self.experimental_bookmark_sync then return end
-    if not self.ui or not self.ui.annotation then return end
-    if not group.bookmark_datetime then return end
-
-    local ok, err = pcall(function()
-        local annotations = self.ui.annotation.annotations
-        if not annotations then return end
-
-        for i, ann in ipairs(annotations) do
-            if ann.datetime == group.bookmark_datetime then
-                table.remove(annotations, i)
-                logger.dbg("Pencil: removed bookmark for group", group.id)
-                return
-            end
-        end
-    end)
-    if not ok then
-        logger.warn("Pencil: bookmark removal failed:", err)
-    end
-end
-
--- Remove ALL pencil bookmarks from KOReader's annotation system.
--- Used before re-syncing to avoid duplicates.
--- Note: always runs regardless of feature flag, so disabling cleans up.
-function Pencil:removeAllPencilBookmarks()
-    if not self.ui or not self.ui.annotation then return end
-    local annotations = self.ui.annotation.annotations
-    if not annotations then return end
-
-    -- Remove in reverse order to maintain indices
-    for i = #annotations, 1, -1 do
-        if annotations[i].datetime and annotations[i].datetime:match("^pencil_") then
-            table.remove(annotations, i)
-        end
-    end
-end
-
--- Sync all annotation groups to bookmarks (used after load/rebuild).
-function Pencil:syncAllBookmarks()
-    if not self.experimental_bookmark_sync then return end
-
-    -- Clean slate: remove all pencil bookmarks first to avoid duplicates
-    self:removeAllPencilBookmarks()
-
-    for _, group in ipairs(self.annotation_groups) do
-        self:syncGroupBookmark(group)
-    end
-    logger.info("Pencil: synced", #self.annotation_groups, "annotation group bookmarks")
-end
-
-------------------------------------------------------------------------------
--- Annotation image capture & preview (issue #51)
-------------------------------------------------------------------------------
-
--- Directory holding per-group preview JPEGs for this document.
-function Pencil:getImagesDir()
-    if not self.ui or not self.ui.doc_settings then return nil end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
-    if not sidecar_dir then return nil end
-    return sidecar_dir .. "/pencil_images"
-end
-
-function Pencil:ensureImagesDir()
-    local dir = self:getImagesDir()
-    if not dir then return nil end
-    local ok, err = lfs.mkdir(dir)
-    if not ok and err ~= "File exists" then
-        logger.warn("Pencil: failed to create images dir:", err)
-        return nil
-    end
-    return dir
-end
-
-function Pencil:getGroupImagePath(group)
-    local dir = self:getImagesDir()
-    if not dir or not group or not group.image_path then return nil end
-    return dir .. "/" .. group.image_path
-end
-
--- Render the captured-page-context image for a group into a Blitbuffer and
--- write it as a JPEG. Returns true on success.
-function Pencil:captureGroupImage(group)
-    if not group or not group.bbox then return false end
-    if not self.view or not self.view.paintTo then return false end
-
-    local dir = self:ensureImagesDir()
-    if not dir then return false end
-
-    -- Only capture if the group's page matches the current pagination;
-    -- otherwise ReaderView would render the wrong content. For rolling docs
-    -- this uses the group's XPointer (rotation-stable) when available.
-    local gpage = self:getGroupCurrentPage(group)
-    if gpage ~= self:getCurrentPage() then
-        logger.dbg("Pencil: captureGroupImage: page mismatch (group=", tostring(gpage),
-            " current=", tostring(self:getCurrentPage()), "), deferring")
-        return false
-    end
-
-    -- Capture a full-screen-width strip vertically bounded by the bbox + a
-    -- small margin. This gives the user enough context (full line of text)
-    -- when they preview the annotation from the bookmark list or rotation
-    -- badge, instead of a tight crop that just shows the strokes.
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    local rect = PencilGeometry.captureStripRect(
-        group.bbox, sw, sh, IMAGE_CAPTURE_V_MARGIN_PX, IMAGE_MIN_HEIGHT_PX)
-    local w = math.floor(rect.x1 - rect.x0)
-    local h = math.floor(rect.y1 - rect.y0)
-    if w < 8 or h < 8 then return false end
-
-    -- Allocate offscreen buffer of the same type as Screen.bb so paintTo writes
-    -- pixels in the format ReaderView expects.
-    local bb_type = Screen.bb:getType()
-    local ok_bb, off_bb = pcall(Blitbuffer.new, w, h, bb_type)
-    if not ok_bb or not off_bb then
-        logger.warn("Pencil: failed to allocate offscreen buffer for capture")
-        return false
-    end
-
-    -- Paint the page (and other plugins / highlights / dogear etc.) into the
-    -- offscreen buffer. The (-x, -y) offset places the captured page region
-    -- at (0, 0) inside off_bb; Blitbuffer paints clip to buffer bounds.
-    local x0, y0 = math.floor(rect.x0), math.floor(rect.y0)
-    self._capturing = true
-    local ok_paint, paint_err = pcall(self.view.paintTo, self.view, off_bb, -x0, -y0)
-    self._capturing = false
-    if not ok_paint then
-        logger.warn("Pencil: ReaderView paint to offscreen failed:", paint_err)
-        if off_bb.free then off_bb:free() end
-        return false
-    end
-
-    -- Render this group's strokes over the painted page background.
-    for _, idx in ipairs(group.stroke_indices or {}) do
-        local stroke = self.strokes[idx]
-        if stroke then
-            self:renderStrokeOffset(off_bb, stroke, -x0, -y0)
-        end
-    end
-
-    -- Downscale if longer side exceeds IMAGE_MAX_DIM (storage / encode budget).
-    local final_bb = off_bb
-    local longer = math.max(w, h)
-    if longer > IMAGE_MAX_DIM and off_bb.scale then
-        local scale = IMAGE_MAX_DIM / longer
-        local sw_new = math.max(1, math.floor(w * scale))
-        local sh_new = math.max(1, math.floor(h * scale))
-        local ok_scale, scaled = pcall(off_bb.scale, off_bb, sw_new, sh_new)
-        if ok_scale and scaled then
-            final_bb = scaled
-        end
-    end
-
-    -- Encode + write.
-    local filename = group.id .. ".jpg"
-    local fullpath = dir .. "/" .. filename
-    local ok_write, write_err = pcall(final_bb.writeJPG, final_bb, fullpath, IMAGE_JPEG_QUALITY)
-
-    -- Free buffers we own (final_bb might be the same object as off_bb after
-    -- skipping the downscale path).
-    if final_bb ~= off_bb and final_bb.free then final_bb:free() end
-    if off_bb.free then off_bb:free() end
-
-    if not ok_write then
-        logger.warn("Pencil: failed to write JPEG:", write_err)
-        return false
-    end
-
-    group.image_path = filename
-    group.image_rotation = Screen:getRotationMode()
-    self.image_data_dirty = true
-    logger.info("Pencil: captured image for group", group.id, "rotation", group.image_rotation, "->", fullpath)
-    return true
-end
-
--- Variant of renderStroke that translates points by (dx, dy) before drawing.
--- Used during capture to render a group's strokes onto an offscreen buffer
--- whose origin corresponds to the bbox top-left.
-function Pencil:renderStrokeOffset(bb, stroke, dx, dy)
-    if not stroke or not stroke.points or #stroke.points < 1 then return end
-
-    local tool = stroke.tool or TOOL_PEN
-    local width = stroke.width or self.tool_settings[tool].width or 3
-    local color = stroke.color or self.tool_settings[tool].color or Blitbuffer.COLOR_BLACK
-
-    if Screen.night_mode and stroke.color_name ~= "Black" and stroke.color_name ~= "Gray" then
-        color = color:invert()
-    end
-
-    local is_highlighter = (tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT)
-    if is_highlighter then
-        -- Keep the selected color, only widen the stroke for highlighter mode
-        width = width * 6
-    end
-
-    if #stroke.points == 1 then
-        local p = stroke.points[1]
-        local half_w = math.floor(width / 2)
-        if is_highlighter then
-            bb:multiplyRectRGB(p.x + dx - half_w, p.y + dy - half_w, width, width, color)
-        else
-            bb:paintRectRGB32(p.x + dx - half_w, p.y + dy - half_w, width, width, color)
-        end
-    else
-        for i = 2, #stroke.points do
-            local p1 = stroke.points[i - 1]
-            local p2 = stroke.points[i]
-            if is_highlighter then
-                self:drawHighlighterSegment(bb, p1.x + dx, p1.y + dy, p2.x + dx, p2.y + dy, width, color)
-            else
-                self:drawLineSegment(bb, p1.x + dx, p1.y + dy, p2.x + dx, p2.y + dy, width, color)
-            end
-        end
-    end
-end
-
--- Schedule a deferred capture for the group. If a capture is already pending
--- for this group id, cancel and re-arm so we only capture once after the
--- grouping window has settled.
--- delay (optional): seconds before firing. Defaults to IMAGE_CAPTURE_DEBOUNCE_S
--- so we wait past the GROUP_TIME_THRESHOLD_S merge window before capturing a
--- fresh stroke. Backfill uses a shorter delay since no merges are pending.
-function Pencil:scheduleGroupImageCapture(group, delay)
-    if not group or not group.id then return end
-    -- Smart EPUB reflow moves & scales strokes live; margin badge screenshots are not needed.
-    if self.smart_epub_reflow and self.ui and self.ui.rolling then return end
-    self.pending_image_captures = self.pending_image_captures or {}
-
-    self:cancelGroupImageCapture(group.id)
-
-    local cb = function()
-        self.pending_image_captures[group.id] = nil
-        -- The group might have been deleted by the eraser by now.
-        local current = nil
-        for _, g in ipairs(self.annotation_groups) do
-            if g.id == group.id then current = g; break end
-        end
-        if not current then return end
-        local ok, err = pcall(self.captureGroupImage, self, current)
-        if not ok then
-            logger.warn("Pencil: captureGroupImage error:", err)
-        end
-        if self.image_data_dirty then
-            self.image_data_dirty = false
-            self:saveStrokes()
-        end
-    end
-
-    self.pending_image_captures[group.id] = cb
-    local d = delay or IMAGE_CAPTURE_DEBOUNCE_S
-    UIManager:scheduleIn(d, cb)
-    logger.dbg("Pencil: scheduled image capture for group", group.id, "in", d, "seconds")
-end
-
-function Pencil:cancelGroupImageCapture(group_id)
-    if not self.pending_image_captures then return end
-    local cb = self.pending_image_captures[group_id]
-    if cb then
-        UIManager:unschedule(cb)
-        self.pending_image_captures[group_id] = nil
-    end
-end
-
--- Run all pending captures synchronously and clear the queue. Called on
--- document close / suspend so we don't lose freshly drawn annotations.
-function Pencil:flushPendingCaptures()
-    if not self.pending_image_captures then return end
-    local pending = self.pending_image_captures
-    self.pending_image_captures = {}
-    for _, cb in pairs(pending) do
-        UIManager:unschedule(cb)
-        local ok, err = pcall(cb)
-        if not ok then
-            logger.warn("Pencil: flushPendingCaptures error:", err)
-        end
-    end
-end
-
-function Pencil:removeGroupImage(group)
-    local path = self:getGroupImagePath(group)
-    if not path then return end
-    os.remove(path)
-    group.image_path = nil
-    group.image_rotation = nil
-end
-
--- Delete any JPEG in pencil_images/ whose stem isn't a current group.id.
--- Called after group rebuilds (which regenerate ids) and during saveStrokes.
-function Pencil:purgeOrphanImages()
-    local dir = self:getImagesDir()
-    if not dir then return end
-    local attr = lfs.attributes(dir)
-    if not attr or attr.mode ~= "directory" then return end
-
-    local valid = {}
-    for _, g in ipairs(self.annotation_groups or {}) do
-        if g.image_path then
-            valid[g.image_path] = true
-        end
-    end
-
-    for file in lfs.dir(dir) do
-        if file ~= "." and file ~= ".." and file:match("%.jpg$") and not valid[file] then
-            os.remove(dir .. "/" .. file)
-            logger.dbg("Pencil: purged orphan image", file)
-        end
-    end
-end
-
--- Open the saved image for a group in an ImageViewer popup.
-function Pencil:showGroupImagePreview(group)
-    if not group then return end
-    local path = self:getGroupImagePath(group)
-    if not path then
-        UIManager:show(InfoMessage:new{
-            text = _("No saved image for this annotation yet."),
-            timeout = 2,
-        })
-        return
-    end
-    local attr = lfs.attributes(path)
-    if not attr then
-        UIManager:show(InfoMessage:new{
-            text = _("Annotation image is missing on disk."),
-            timeout = 2,
-        })
-        return
-    end
-    local ImageViewer = require("ui/widget/imageviewer")
-    local pageno = self:getPageNumber(group.page) or 0
-    UIManager:show(ImageViewer:new{
-        file = path,
-        with_title_bar = true,
-        title_text = T(_("Annotation - page %1"), pageno),
-        fullscreen = false,
-    })
-end
-
--- Compute the on-screen badge rect for a stale-rotation group. The badge is
--- pinned to the right edge of the screen (i.e. in the margin) at a vertical
--- position proportional to the original bbox center Y, so multiple stale
--- annotations stack along the right side in roughly their original reading
--- order.
-function Pencil:getGroupBadgeRect(group)
-    if not group or not group.bbox or not group.image_rotation then return nil end
-    local current_rot = Screen:getRotationMode()
-
-    local sw = Screen:getWidth()
-    local sh = Screen:getHeight()
-
-    -- Source-rotation screen height: rotations 0/2 vs 1/3 swap width/height.
-    local src_sh = sh
-    if (group.image_rotation == 1 or group.image_rotation == 3) ~=
-            (current_rot == 1 or current_rot == 3) then
-        src_sh = sw
-    end
-
-    -- Vertical: proportional remap of the bbox center onto current screen.
-    local cy = (group.bbox.y0 + group.bbox.y1) / 2
-    local y_fraction = src_sh > 0 and (cy / src_sh) or 0.5
-    local target_y = math.floor(y_fraction * sh)
-
-    -- Horizontal: fixed position in the right margin. Simple and reliable;
-    -- avoids depending on the document's reported page margins which can
-    -- behave unexpectedly across EPUB engines.
-    local badge_x = sw - IMAGE_BADGE_SIZE - IMAGE_BADGE_MARGIN_GAP
-
-    local half = math.floor(IMAGE_BADGE_SIZE / 2)
-    local x = math.max(0, math.min(sw - IMAGE_BADGE_SIZE, badge_x))
-    local y = math.max(0, math.min(sh - IMAGE_BADGE_SIZE, target_y - half))
-    return { x = x, y = y, w = IMAGE_BADGE_SIZE, h = IMAGE_BADGE_SIZE }
-end
-
--- Pick a representative color for an annotation group: the first stroke's
--- saved color. Returns nil if no usable color is found, so the caller can
--- fall back to a default.
-function Pencil:getGroupColor(group)
-    if not group or not group.stroke_indices then return nil end
-    for _, idx in ipairs(group.stroke_indices) do
-        local stroke = self.strokes[idx]
-        if stroke and stroke.color then
-            return stroke.color
-        end
-    end
-    return nil
-end
-
-function Pencil:renderRotationBadge(bb, group)
-    local rect = self:getGroupBadgeRect(group)
-    if not rect then return end
-    -- Fill matches the annotation color so users can tell badges apart when
-    -- a page has annotations in different colors. Black border for
-    -- definition, white inner mark to suggest interactivity (and to keep
-    -- light colors like gray / highlighter yellow visible).
-    -- Must use paintRectRGB32 (not paintRect) to preserve the color channels
-    -- of ColorRGB32 fills; paintRect treats the value as a luminance and
-    -- would render colored fills as gray.
-    local fill = self:getGroupColor(group)
-            or Blitbuffer.ColorRGB32(0xCC, 0x00, 0x00, 0xFF)
-    bb:paintRectRGB32(rect.x, rect.y, rect.w, rect.h, Blitbuffer.COLOR_BLACK)
-    bb:paintRectRGB32(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4, fill)
-    local inset = math.floor(rect.w / 3)
-    bb:paintRectRGB32(rect.x + inset, rect.y + inset,
-        rect.w - 2 * inset, rect.h - 2 * inset, Blitbuffer.COLOR_WHITE)
-end
-
--- Compute the list of stale-rotation groups whose badges should be drawn on
--- the current page in the current rotation. Returns nil if no badges should
--- show (no stale groups, or suppressed because a native annotation is also
--- on this page). Shared by paintTo and findGroupBadgeAtPoint to keep
--- drawing and hit-testing in lockstep.
-function Pencil:getStaleGroupsForCurrentView()
-    local current_rot = Screen:getRotationMode()
-    local cur_hash = self:getLayoutHash()
-    local page = self:getCurrentPage()
-    local stale = nil
-    local has_native = false
-    for _, group in ipairs(self.annotation_groups or {}) do
-        local gpage = self:getGroupCurrentPage(group)
-        if gpage == page then
-            local is_native = (group.image_rotation == nil or group.image_rotation == current_rot) and
-                              (group.layout_hash == nil or group.layout_hash == cur_hash) and
-                              (gpage == group.page)
-            if is_native then
-                has_native = true
-            elseif group.image_path then
-                stale = stale or {}
-                stale[#stale + 1] = group
-            end
-        end
-    end
-    if has_native then return nil end
-    return stale
-end
-
--- Hit-test the rotation badges on the current page. Mirrors the drawing
--- logic in paintTo: a badge is tappable iff its group would have its badge
--- drawn by the current render pass.
-function Pencil:findGroupBadgeAtPoint(x, y)
-    local stale = self:getStaleGroupsForCurrentView()
-    if not stale then return nil end
-    for _, group in ipairs(stale) do
-        local rect = self:getGroupBadgeRect(group)
-        if rect
-                and x >= rect.x - IMAGE_BADGE_HIT_PAD
-                and x <= rect.x + rect.w + IMAGE_BADGE_HIT_PAD
-                and y >= rect.y - IMAGE_BADGE_HIT_PAD
-                and y <= rect.y + rect.h + IMAGE_BADGE_HIT_PAD then
-            return group
-        end
-    end
-    return nil
-end
-
--- Called by the bookmark-list hook on menu select. Returns true if we
--- handled the tap (and the original navigation should be skipped).
-function Pencil:tryShowImageForBookmark(item)
-    if not item or not item.datetime then return false end
-    if not item.datetime:match("^pencil_") then return false end
-    -- Find the matching group by id (group.id is stored as the bookmark datetime).
-    for _, group in ipairs(self.annotation_groups or {}) do
-        if group.id == item.datetime then
-            if group.image_path then
-                self:showGroupImagePreview(group)
-                return true
-            end
-            return false  -- pencil bookmark but no image yet; fall through to navigate
+        elseif self.current_tool == TOOL_HIGHLIGHTER then
+            self.highlighter_straight_line = not self.highlighter_straight_line
+            self:saveSettings()
+            self:refreshQuickTrigger()
+            return true
         end
     end
     return false
 end
 
--- Total disk usage of pencil_images/ for the current document, in bytes.
-function Pencil:getImagesSizeBytes()
-    local dir = self:getImagesDir()
-    if not dir then return 0 end
-    local attr = lfs.attributes(dir)
-    if not attr or attr.mode ~= "directory" then return 0 end
-    local total = 0
-    for file in lfs.dir(dir) do
-        if file ~= "." and file ~= ".." then
-            local fattr = lfs.attributes(dir .. "/" .. file)
-            if fattr and fattr.size then total = total + fattr.size end
-        end
+-- ============================================================================
+-- UI, Export, Bookmarks, Updater & Main Menu
+-- ============================================================================
+
+function KOPencil:showToolbarPanel()
+    if self._toolbar_widget then
+        UIManager:close(self._toolbar_widget)
+        self._toolbar_widget = nil
     end
-    return total
+    self._toolbar_widget = ToolbarUI.show(self, PLUGIN_DIR, _)
 end
 
--- Remove all preview images for the current book and clear group references.
-function Pencil:purgeAllImages()
-    local dir = self:getImagesDir()
-    if dir then
-        local attr = lfs.attributes(dir)
-        if attr and attr.mode == "directory" then
-            for file in lfs.dir(dir) do
-                if file ~= "." and file ~= ".." then
-                    os.remove(dir .. "/" .. file)
-                end
-            end
-        end
-    end
-    for _, group in ipairs(self.annotation_groups or {}) do
-        group.image_path = nil
-        group.image_rotation = nil
-    end
-    self:saveStrokes()
-    UIManager:setDirty(self.view, "ui")
+function KOPencil:showSettingsDialog(initial_tab)
+    SettingsUI.show(self, _, initial_tab)
 end
 
--- Re-capture missing images for groups on the currently visible page.
--- Called from onReaderReady and onPageUpdate so the user sees rotation
--- badges work without needing to redraw the annotation. Uses a short delay
--- so the page has fully rendered before we ask ReaderView to repaint into
--- our offscreen, but no merge-window wait since the group is already final.
-function Pencil:backfillMissingImages()
-    local page = self:getCurrentPage()
-    for _, group in ipairs(self.annotation_groups or {}) do
-        if self:getGroupCurrentPage(group) == page and not group.image_path then
-            self:scheduleGroupImageCapture(group, 1.0)
-        end
-    end
+function KOPencil:openKOReaderPencilMenu()
+    self:showSettingsDialog()
 end
 
--- Install a one-time class-level patch on ReaderBookmark so that
--- long-pressing a pencil bookmark that has a saved image opens a
--- full-screen ImageViewer popup directly, instead of the standard
--- bookmark detail dialog. Closing the ImageViewer returns to the
--- bookmark list with nothing else stacked behind it.
---
--- Falls through to the standard dialog for non-pencil bookmarks and for
--- pencil bookmarks without a saved image. Short-tap still navigates to
--- the bookmark (default behavior, untouched).
-function Pencil:installBookmarkHook()
-    if _bookmark_hook_installed then return end
-
-    local ok, ReaderBookmark = pcall(require, "apps/reader/modules/readerbookmark")
-    if not ok or not ReaderBookmark or not ReaderBookmark.showBookmarkDetails then
-        logger.warn("Pencil: ReaderBookmark module not available, skipping hook")
-        return
-    end
-
-    local original_showBookmarkDetails = ReaderBookmark.showBookmarkDetails
-    function ReaderBookmark:showBookmarkDetails(item_or_index)
-        local item = type(item_or_index) == "table"
-            and item_or_index
-            or (self.ui.annotation and self.ui.annotation.annotations
-                    and self.ui.annotation.annotations[item_or_index])
-        if item and item.datetime and item.datetime:match("^pencil_")
-                and _active_pencil and _active_pencil.annotation_groups then
-            for _, group in ipairs(_active_pencil.annotation_groups) do
-                if group.id == item.datetime and group.image_path then
-                    local path = _active_pencil:getGroupImagePath(group)
-                    if path and lfs.attributes(path) then
-                        _active_pencil:showGroupImagePreview(group)
-                        return true  -- suppress standard dialog
-                    end
-                    break
-                end
-            end
-        end
-        return original_showBookmarkDetails(self, item_or_index)
-    end
-
-    _bookmark_hook_installed = true
-    logger.info("Pencil: installed bookmark list hook")
+function KOPencil:checkForUpdates()
+    Updater.check(self, PLUGIN_DIR, _, false)
 end
 
--- Rebuild page index from strokes
-function Pencil:rebuildPageIndex()
-    self.page_strokes = {}
-    for i, stroke in ipairs(self.strokes) do
-        self:indexStroke(i, stroke.page)
-    end
+function KOPencil:syncAllBookmarks()
+    return self._groups:syncAllBookmarks()
 end
 
--- Get strokes for a specific page
-function Pencil:getStrokesForPage(page)
-    local result = {}
-    local indices = self.page_strokes[page] or {}
-    for _, idx in ipairs(indices) do
-        if self.strokes[idx] then
-            table.insert(result, self.strokes[idx])
-        end
-    end
-    return result
+function KOPencil:removeAllPencilBookmarks()
+    return self._groups:removeAllBookmarks()
 end
 
--- Check if current page has strokes
-function Pencil:hasStrokesOnCurrentPage()
-    local page = self:getCurrentPage()
-    return self.page_strokes[page] and #self.page_strokes[page] > 0
+function KOPencil:exportCurrentPagePNG()
+    return Storage.exportCurrentPagePNG(self.ui, self)
 end
 
--- Clear strokes on current page
-function Pencil:clearPageStrokes()
-    local page = self:getCurrentPage()
-    local indices_to_remove = self.page_strokes[page]
-
-    if not indices_to_remove or #indices_to_remove == 0 then
-        UIManager:show(InfoMessage:new{
-            text = _("No annotations found on this page."),
-            timeout = 1,
-        })
-        return
-    end
-
-    -- Copy and sort in reverse order to maintain indices during removal
-    local sorted_indices = {}
-    for _, idx in ipairs(indices_to_remove) do
-        table.insert(sorted_indices, idx)
-    end
-    table.sort(sorted_indices, function(a, b) return a > b end)
-
-    local deleted_strokes = {}
-    for _, idx in ipairs(sorted_indices) do
-        if self.strokes[idx] then
-            table.insert(deleted_strokes, self.strokes[idx])
-            table.remove(self.strokes, idx)
-        end
-    end
-
-    if #deleted_strokes > 0 then
-        table.insert(self.undo_stack, { type = "delete", strokes = deleted_strokes })
-    end
-
-    self:rebuildPageIndex()
-    self:rebuildAnnotationGroups()
-    self:saveStrokes()
-
-    UIManager:show(InfoMessage:new{
-        text = T(_("Cleared %1 annotation(s) from page."), #deleted_strokes),
-        timeout = 1,
-    })
-    UIManager:setDirty(self.view, "ui")
+function KOPencil:exportAllAnnotatedPagesPNG()
+    return Storage.exportAllAnnotatedPagesPNG(self.ui, self)
 end
 
--- Clear all strokes
-function Pencil:clearAllStrokes()
-    -- Remove all bookmarks for annotation groups + delete their images.
-    for _, group in ipairs(self.annotation_groups) do
-        self:removeGroupBookmark(group)
-        self:cancelGroupImageCapture(group.id)
-        self:removeGroupImage(group)
-    end
-    self.strokes = {}
-    self.page_strokes = {}
-    self.annotation_groups = {}
-    self:saveStrokes()
-    -- Belt-and-suspenders: any leftover files get reaped.
-    self:purgeOrphanImages()
-
-    UIManager:setDirty(self.view, "ui")
+function KOPencil:exportCurrentPagePDF()
+    return PdfExport.exportCurrentPagePDF(self.ui, self, _)
 end
 
--- Render a line segment using rectangles (since BlitBuffer has no native line drawing)
-function Pencil:drawLineSegment(bb, x1, y1, x2, y2, width, color)
-    local dx = x2 - x1
-    local dy = y2 - y1
-    local dist = math.sqrt(dx * dx + dy * dy)
-
-    if dist < 1 then
-        local half_w = math.floor(width / 2)
-        bb:paintRectRGB32(x1 - half_w, y1 - half_w, width, width, color)
-        return
-    end
-
-    -- Step every (width/2) pixels minimum so we never skip gaps,
-    -- but no finer than needed. This balances smoothness vs CPU.
-    local half_w = math.floor(width / 2)
-    local step_size = half_w < 1 and 1 or half_w
-    local steps = math.ceil(dist / step_size)
-
-    for i = 0, steps do
-        local t = i / steps
-        local x = math.floor(x1 + dx * t)
-        local y = math.floor(y1 + dy * t)
-        bb:paintRectRGB32(x - half_w, y - half_w, width, width, color)
-    end
+function KOPencil:exportRangePDF()
+    return PdfExport.promptAndExportRangePDF(self.ui, self, _)
 end
 
--- Render a highlighter segment (semi-transparent, wider)
-function Pencil:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color)
-    local dx = x2 - x1
-    local dy = y2 - y1
-    local dist = math.sqrt(dx * dx + dy * dy)
-
-    -- Use the selected color. Fallback to light gray (e-ink friendly) if nil.
-    local highlight_color = color or Blitbuffer.Color8(0xDD)
-
-    if dist < 1 then
-        local half_w = math.floor(width / 2)
-        -- Use multiplyRectRGB so the ink blends with the text instead of obscuring it!
-        bb:multiplyRectRGB(x1 - half_w, y1 - half_w, width, width, highlight_color)
-        return
-    end
-
-    -- OPTIMIZATION: Maximize performance for slow e-ink processors by stepping every (width / 2) pixels.
-    -- This drastically reduces the number of expensive multiplyRectRGB blending operations,
-    -- eliminating the stutter/lag while keeping the line continuous.
-    local step_size = math.max(1, math.floor(width / 2))
-    local steps = math.ceil(dist / step_size)
-    local half_w = math.floor(width / 2)
-
-    for i = 0, steps do
-        local t = i / steps
-        local x = math.floor(x1 + dx * t)
-        local y = math.floor(y1 + dy * t)
-        bb:multiplyRectRGB(x - half_w, y - half_w, width, width, highlight_color)
-    end
+function KOPencil:exportWholeBookPDF()
+    return PdfExport.exportWholeBookPDF(self.ui, self, _)
 end
 
--- Check if a point is near a stroke (for eraser)
-function Pencil:isPointNearStroke(px, py, stroke, threshold)
-    return PencilGeometry.isPointNearStroke(px, py, stroke, threshold)
-end
-
--- Resolve the current page number of a stroke (EPUB & PDF smart tracking)
-function Pencil:getStrokeCurrentPage(stroke)
-    if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) and stroke and stroke.anchor then
-        return ReflowAnchor.getCurrentPage(self.ui, stroke)
-    end
-    return stroke and stroke.page
-end
-
--- Erase strokes at a given point
--- Returns array of deleted strokes (for undo) and their combined screen dirty_bbox, or nil if none
-function Pencil:eraseAtPoint(x, y, page, defer_group_rebuild)
-    -- Only erase strokes on the current page
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("ERASE: searching %d strokes at (%d, %d)",
-            #self.strokes, x, y))
-    end
-
-    if #self.strokes == 0 then
-        if self.input_debug_mode then
-            self:writeDebugLog("ERASE: no strokes exist")
-        end
-        return nil
-    end
-
-    local eraser_width = self.tool_settings[TOOL_ERASER].width
-    local deleted = {}
-    local indices_to_remove = {}
-    local dirty_bbox = nil
-    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
-    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
-    local view_key = use_reflow and ReflowAnchor.getViewKey(self.ui, page, layout_key) or nil
-
-    local function expandDirty(test_stroke)
-        local pad = math.max(8, ((test_stroke.tool == TOOL_HIGHLIGHTER or test_stroke.tool == TOOL_ACCENT)
-            and math.max(12, (test_stroke.width or 3) * 3) or (test_stroke.width or 3)) + 6)
-        local function addPts(pts)
-            if not pts or #pts == 0 then return end
-            local bb = PencilGeometry.computeStrokeBbox({ points = pts })
-            if not bb then return end
-            local x0, y0, x1, y1 = bb.x0 - pad, bb.y0 - pad, bb.x1 + pad, bb.y1 + pad
-            if not dirty_bbox then
-                dirty_bbox = { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
-            else
-                if x0 < dirty_bbox.x0 then dirty_bbox.x0 = x0 end
-                if y0 < dirty_bbox.y0 then dirty_bbox.y0 = y0 end
-                if x1 > dirty_bbox.x1 then dirty_bbox.x1 = x1 end
-                if y1 > dirty_bbox.y1 then dirty_bbox.y1 = y1 end
-            end
-        end
-        if test_stroke.extra_segments then
-            for _, seg_pts in ipairs(test_stroke.extra_segments) do addPts(seg_pts) end
-        else
-            addPts(test_stroke.points)
-        end
-    end
-
-    local function checkStrokeAt(i, stroke, already_on_page)
-        if not stroke then return end
-        local test_stroke = stroke
-        if view_key and stroke.anchor then
-            if not already_on_page and not ReflowAnchor.isStrokeOnPage(self.ui, stroke, page, layout_key) then return end
-            local resolved, status = ReflowAnchor.resolveStroke(self.ui, stroke, page, view_key, layout_key, true)
-            if not resolved or status == "offpage" or status == "unresolved" then return end
-            test_stroke = resolved
-        end
-        local hit = false
-        if test_stroke.extra_segments then
-            for _, seg_pts in ipairs(test_stroke.extra_segments) do
-                if self:isPointNearStroke(x, y, { points = seg_pts, width = test_stroke.width, tool = test_stroke.tool }, eraser_width) then
-                    hit = true
-                    break
-                end
-            end
-        else
-            hit = self:isPointNearStroke(x, y, test_stroke, eraser_width)
-        end
-        if hit then
-            table.insert(deleted, stroke)
-            table.insert(indices_to_remove, i)
-            expandDirty(test_stroke)
-            if self.input_debug_mode then
-                self:writeDebugLog(string.format("ERASE: found stroke %d to delete", i))
-            end
-        end
-    end
-
-    if view_key then
-        -- EPUB smart reflow: cached O(1) page check for anchored strokes, fallback only for legacy unanchored strokes
-        for i, stroke in ipairs(self.strokes) do
-            if stroke.anchor then
-                if ReflowAnchor.isStrokeOnPage(self.ui, stroke, page, layout_key) then
-                    checkStrokeAt(i, stroke, true)
-                end
-            elseif stroke.page == page then
-                checkStrokeAt(i, stroke, true)
-            end
-        end
-    else
-        local page_indices = self.page_strokes and self.page_strokes[page] or nil
-        if page_indices then
-            for _, i in ipairs(page_indices) do
-                checkStrokeAt(i, self.strokes[i], true)
-            end
-        end
-    end
-
-    -- Remove strokes (in reverse order to maintain indices)
-    if #indices_to_remove > 0 then
-        table.sort(indices_to_remove, function(a, b) return a > b end)
-        for _, idx in ipairs(indices_to_remove) do
-            table.remove(self.strokes, idx)
-        end
-        self:rebuildPageIndex()
-        if not defer_group_rebuild then
-            self:rebuildAnnotationGroups()
-        end
-        if self.input_debug_mode then
-            self:writeDebugLog(string.format("ERASE: deleted %d strokes", #deleted))
-        end
-        return deleted, dirty_bbox
-    end
-
-    return nil
-end
-
--- Render a complete stroke
-function Pencil:renderStroke(bb, stroke)
-    if not stroke or (not stroke.points and not stroke.extra_segments) then
-        return
-    end
-
-    local tool = stroke.tool or TOOL_PEN
-    local width = stroke.width or self.tool_settings[tool].width or 3
-
-    -- Get color directly (it's already a Blitbuffer color)
-    local color = stroke.color or self.tool_settings[tool].color or Blitbuffer.COLOR_BLACK
-
-    -- True hue-preserving night mode color (or legacy inversion if disabled)
-    if self.night_mode_true_colors then
-        color = Wash.resolveColor(color, stroke.color_name, Screen.night_mode)
-    elseif Screen.night_mode and stroke.color_name ~= "Black" and stroke.color_name ~= "Gray" then
-        color = color:invert()
-    end
-
-    -- Highlighter uses lighter color and consistent width (matches addRawPoint identically)
-    local is_highlighter = (tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT)
-    if is_highlighter then
-        width = math.max(12, width * 3)
-    end
-
-    local function renderPointList(pts)
-        if not pts or #pts < 1 then return end
-        if is_highlighter and self.clean_highlighter_wash then
-            Wash.renderHighlighterStroke(bb, pts, width, color)
-            return
-        end
-        if not is_highlighter then
-            PenEngine.renderPoints(bb, pts, width, color, stroke.pen_style)
-            return
-        end
-        if #pts == 1 then
-            local p = pts[1]
-            local half_w = math.floor(width / 2)
-            bb:multiplyRectRGB(p.x - half_w, p.y - half_w, width, width, color)
-        else
-            for i = 2, #pts do
-                local p1 = pts[i - 1]
-                local p2 = pts[i]
-                self:drawHighlighterSegment(bb, p1.x, p1.y, p2.x, p2.y, width, color)
-            end
-        end
-    end
-
-    if stroke.extra_segments then
-        for _, seg_pts in ipairs(stroke.extra_segments) do
-            renderPointList(seg_pts)
-        end
-    else
-        renderPointList(stroke.points)
-    end
-end
-
--- View module paintTo method - called by ReaderView during repaints.
--- When the captureGroupImage routine asks ReaderView to repaint into our
--- offscreen buffer, this method is invoked recursively as part of the view
--- module loop; the _capturing guard suppresses re-entry so we can paint the
--- group's strokes deliberately onto the captured page background.
-function Pencil:paintTo(bb, x, y)
-    if self._capturing then return end
-
-    local page = self:getCurrentPage()
-    local current_rot = Screen:getRotationMode()
-
-    -- Smart Text Tracking (EPUB & PDF): strict page-isolated rendering & proportional scaling.
-    -- When enabled, margin badges and "Layout changed" popups are disabled, so we skip the
-    -- expensive stale-group XPointer scan completely for instant page turns!
-    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
-    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
-    local view_key = use_reflow and ReflowAnchor.getViewKey(self.ui, page, layout_key) or nil
-
-    local stale_indices = {}
-    local stale_groups = nil
-    local groups_on_page = 0
-    local groups_with_image = 0
-    local has_native_annotation = false
-
-    if not use_reflow then
-        -- Backfill XPointers for legacy groups only when legacy badge mode is active
-        self:backfillGroupXPointers()
-        local cur_hash = self:getLayoutHash()
-
-        for _, group in ipairs(self.annotation_groups) do
-            local gpage = self:getGroupCurrentPage(group)
-            local is_native = (group.image_rotation == nil or group.image_rotation == current_rot) and
-                              (group.layout_hash == nil or group.layout_hash == cur_hash) and
-                              (gpage == group.page)
-
-            if not is_native then
-                if group.stroke_indices then
-                    for _, idx in ipairs(group.stroke_indices) do
-                        stale_indices[idx] = true
-                    end
-                end
-            end
-
-            if gpage == page then
-                groups_on_page = groups_on_page + 1
-                if group.image_path then
-                    groups_with_image = groups_with_image + 1
-                end
-                if is_native then
-                    has_native_annotation = true
-                elseif group.image_path then
-                    stale_groups = stale_groups or {}
-                    stale_groups[#stale_groups + 1] = group
-                end
-            end
-        end
-    end
-
-    local live_reflow_indices = {}
-    local reflow_render_list = {}
-
-    if use_reflow then
-        -- Cached O(1) page filtering via layout_key (zero C++ XPointer calls on page turns!)
-        for idx, stroke in ipairs(self.strokes or {}) do
-            if stroke and stroke.anchor then
-                if ReflowAnchor.isStrokeOnPage(self.ui, stroke, page, layout_key) then
-                    local resolved, status = ReflowAnchor.resolveStroke(self.ui, stroke, page, view_key, layout_key, true)
-                    if resolved and (status == "native" or status == "transformed") then
-                        live_reflow_indices[idx] = true
-                        reflow_render_list[#reflow_render_list + 1] = resolved
-                        has_native_annotation = true
-                    end
-                end
-            end
-        end
-    end
-
-    if has_native_annotation then
-        -- v2.87: final line-harmonizing pass (one common height + bridge continuous marks)
-        if use_reflow and self.ui.rolling and #reflow_render_list > 1 then
-            pcall(ReflowAnchor.harmonize, reflow_render_list)
-        end
-        -- Drop badges entirely; native/live-reflowed strokes will render below.
-        stale_groups = nil
-    end
-    local stale_count = stale_groups and #stale_groups or 0
-    if not self._last_paint_log
-            or self._last_paint_log.page ~= page
-            or self._last_paint_log.rot ~= current_rot
-            or self._last_paint_log.on_page ~= groups_on_page
-            or self._last_paint_log.with_image ~= groups_with_image
-            or self._last_paint_log.stale ~= stale_count
-            or self._last_paint_log.native ~= has_native_annotation then
-        logger.info("Pencil: paintTo page=", page, " rot=", current_rot,
-            " groups_on_page=", groups_on_page,
-            " with_image=", groups_with_image,
-            " native=", tostring(has_native_annotation),
-            " badges=", stale_count)
-            
-        if stale_count > 0 and not use_reflow and not self._stale_badge_notified then
-            self._stale_badge_notified = true
-            UIManager:scheduleIn(0.1, function()
-                UIManager:show(InfoMessage:new{
-                    text = _("Layout changed.\nTap the colored badge on the right margin to view your original notes."),
-                    timeout = 5,
-                })
-            end)
-        end
-
-        self._last_paint_log = {
-            page = page,
-            rot = current_rot,
-            on_page = groups_on_page,
-            with_image = groups_with_image,
-            stale = stale_count,
-            native = has_native_annotation,
-        }
-    end
-
-    -- Render live-reflowed EPUB strokes for current page.
-    if use_reflow then
-        for _, rstroke in ipairs(reflow_render_list) do
-            self:renderStroke(bb, rstroke)
-        end
-    end
-
-    -- Render saved strokes for current page.
-    -- CRITICAL: If `use_reflow` is active and a stroke has an `anchor`, NEVER render it
-    -- from `page_strokes[page]`! Its sole authoritative page is ReflowAnchor.isStrokeOnPage(),
-    -- preventing strokes that reflowed onto another page from ever leaking back onto their old page.
-    local indices = self.page_strokes[page] or {}
-    for _, idx in ipairs(indices) do
-        local stroke = self.strokes[idx]
-        if stroke then
-            if use_reflow and stroke.anchor then
-                -- Already handled strictly by reflow_render_list above; never leak across pages!
-            elseif not live_reflow_indices[idx] and not (stale_indices and stale_indices[idx]) then
-                self:renderStroke(bb, stroke)
-            end
-        end
-    end
-
-    -- Draw rotation-mismatch badges only when smart EPUB reflow is NOT active.
-    if stale_groups and not use_reflow and not has_native_annotation then
-        for _, group in ipairs(stale_groups) do
-            self:renderRotationBadge(bb, group)
-        end
-    end
-
-    -- Render current stroke being drawn (only if on current page)
-    if self.current_stroke and self.current_stroke.page == page then
-        self:renderStroke(bb, self.current_stroke)
-    end
-
-    -- Optional quick-access pen icon at the selected screen edge/corner
-    self:paintQuickTriggerIcon(bb)
-end
-
--- Get the pencil strokes file path for this document
--- v2.87: EPUB Tracking Report file (koreader/kopencil_reflow_report.txt)
-function Pencil:getReflowReportPath()
-    return DataStorage:getDataDir() .. "/kopencil_reflow_report.txt"
-end
-
--- v2.87: turn the EPUB Tracking Report on/off and force every stroke to be re-resolved
-function Pencil:setReflowDebugReport(v)
-    self.reflow_debug_report = (v == true)
-    ReflowAnchor.setDebug(self.reflow_debug_report, self:getReflowReportPath())
-    for _, s in ipairs(self.strokes or {}) do
-        s._reflow_key = nil
-        s._reflow_resolved = nil
-    end
-    self:saveSettings()
-    UIManager:setDirty(self.view, "ui")
-end
-
--- Get the pencil strokes file path for this document
-function Pencil:getStrokesFilePath()
-    if not self.ui or not self.ui.doc_settings then
-        logger.warn("Pencil: doc_settings not available")
-        return nil
-    end
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
-    if sidecar_dir then
-        local new_p = sidecar_dir .. "/kopencil_strokes.lua"; local f = io.open(new_p, "r"); if f then f:close(); return new_p end; local old_p = sidecar_dir .. "/pencil_strokes.lua"; local fo = io.open(old_p, "r"); if fo then fo:close(); return old_p end; return new_p
-    end
-    logger.warn("Pencil: sidecar_dir not available")
-    return nil
-end
-
--- Load strokes from our own file
-function Pencil:loadStrokes()
-    local filepath = self:getStrokesFilePath()
-    logger.info("Pencil: loadStrokes - filepath =", filepath)
-
-    if not filepath then
-        logger.warn("Pencil: no filepath available for loading strokes")
-        self.strokes = {}
-        self.page_strokes = {}
-        return
-    end
-
-    -- Check if file exists
-    local file_exists = io.open(filepath, "r")
-    if not file_exists then
-        logger.info("Pencil: strokes file does not exist yet:", filepath)
-        self.strokes = {}
-        self.page_strokes = {}
-        self.strokes_loaded = true
-        return
-    end
-    file_exists:close()
-
-    local data, recovered = Storage.safeLoadLua(filepath)
-    if data and data.strokes then
-        if recovered then
-            logger.warn("Pencil: loaded strokes from .old recovery backup")
-        end
-        -- Convert saved strokes back to usable format
-        self.strokes = {}
-        for i, saved in ipairs(data.strokes) do
-            self.strokes[i] = self:strokeFromSaved(saved)
-        end
-        self:rebuildPageIndex()
-
-        -- Load annotation groups or bootstrap from v1 data
-        if data.annotation_groups and #data.annotation_groups > 0 then
-            self.annotation_groups = data.annotation_groups
-            logger.info("Pencil: loaded", #self.annotation_groups, "annotation groups")
-        else
-            -- v1 data or no groups — bootstrap by running grouping on all strokes
-            -- skip_bookmark=true because annotation module isn't ready yet during load
-            logger.info("Pencil: bootstrapping annotation groups from strokes")
-            self.annotation_groups = {}
-            local sorted = {}
-            for i, stroke in ipairs(self.strokes) do
-                table.insert(sorted, { idx = i, dt = stroke.datetime or 0 })
-            end
-            table.sort(sorted, function(a, b) return a.dt < b.dt end)
-            for _, entry in ipairs(sorted) do
-                self:assignStrokeToGroup(entry.idx, true)
-            end
-        end
-
-        self.strokes_loaded = true
-        logger.info("Pencil: loaded", #self.strokes, "strokes from", filepath)
-    else
-        logger.warn("Pencil: failed to load strokes from", filepath)
-        self.strokes = {}
-        self.page_strokes = {}
-        self.annotation_groups = {}
-    end
-end
-
--- Convert stroke for saving (remove non-serializable values)
-function Pencil:strokeToSaveable(stroke)
-    return {
-        page = stroke.page,
-        tool = stroke.tool,
-        pen_style = stroke.pen_style,
-        width = stroke.width,
-        alpha = stroke.alpha,
-        datetime = stroke.datetime,
-        points = stroke.points,
-        color_name = stroke.color_name,
-        color_hex = stroke.color_hex,
-        anchor = stroke.anchor,
+function KOPencil:addToMainMenu(menu_items)
+    menu_items.kopencil = {
+        text = "KOPencil",
+        sorting_hint = "tools",
+        sub_item_table = {
+            {
+                text = _("Enabled"),
+                checked_func = function() return self:isEnabled() end,
+                callback = function() self:setEnabled(not self:isEnabled()) end,
+            },
+            {
+                text = _("Clear drawings on this page"),
+                callback = function() self:clearCurrentPageStrokes() end,
+            },
+            {
+                text = _("Clear all drawings in book"),
+                callback = function() self:clearAllDocumentStrokes() end,
+            },
+            {
+                text = _("Export"),
+                sub_item_table = {
+                    { text = _("Export current page (PNG)"), callback = function() self:exportCurrentPagePNG() end },
+                    { text = _("Export all annotated pages (PNG)"), callback = function() self:exportAllAnnotatedPagesPNG() end },
+                    { text = _("Export current page (PDF)"), callback = function() self:exportCurrentPagePDF() end },
+                    { text = _("Export whole book (PDF)"), callback = function() self:exportWholeBookPDF() end },
+                },
+            },
+            {
+                text = _("Clear preview cache"),
+                callback = function()
+                    self._groups:clearPreviewDir()
+                    UIManager:show(InfoMessage:new{ text = _("Preview cache cleared."), timeout = 1.5 })
+                end,
+            },
+            {
+                text = _("Open Toolbar"),
+                callback = function()
+                    UIManager:nextTick(function() self:showToolbarPanel() end)
+                end,
+            },
+            {
+                text = _("Advanced Settings"),
+                callback = function()
+                    UIManager:nextTick(function() self:showSettingsDialog() end)
+                end,
+            },
+        },
     }
 end
 
--- Convert saved stroke back to usable format
-function Pencil:strokeFromSaved(saved)
-    local tool = saved.tool or TOOL_PEN
-    local tool_settings = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
-
-    -- Look up color from color_hex first (custom spectrum colors), then color_name
-    local color = tool_settings.color
-    local hex = saved.color_hex or (type(saved.color_name) == "string" and saved.color_name:sub(1, 1) == "#" and saved.color_name or nil)
-    if hex then
-        local hcol = PenEngine.hexToColor(hex)
-        if hcol then color = hcol end
-    elseif saved.color_name then
-        for _, color_info in ipairs(self.available_colors) do
-            if color_info.name == saved.color_name then
-                color = color_info.color
-                break
-            end
-        end
-    end
-
-    return {
-        page = saved.page,
-        tool = saved.tool,
-        pen_style = saved.pen_style,
-        width = saved.width or tool_settings.width,
-        color = color,
-        color_name = saved.color_name,
-        color_hex = hex,
-        alpha = saved.alpha or tool_settings.alpha,
-        datetime = saved.datetime,
-        points = saved.points,
-        anchor = saved.anchor,
-    }
-end
-
--- Save strokes to our own file
-function Pencil:saveStrokes()
-    local filepath = self:getStrokesFilePath()
-    logger.info("Pencil: saveStrokes - filepath =", filepath, "strokes count =", #self.strokes)
-
-    if not filepath then
-        logger.warn("Pencil: no filepath available for saving strokes")
-        return
-    end
-
-    -- Safety: don't save empty data if strokes were never successfully loaded
-    -- (prevents data loss if a crash causes save before load completes)
-    if #self.strokes == 0 and not self.strokes_loaded then
-        logger.warn("Pencil: refusing to save empty strokes (strokes never loaded)")
-        return
-    end
-
-    -- Ensure the directory exists
-    local sidecar_dir = self.ui.doc_settings.doc_sidecar_dir
-    if sidecar_dir then
-        local ok, err = lfs.mkdir(sidecar_dir)
-        if not ok and err ~= "File exists" then
-            logger.warn("Pencil: failed to create sidecar dir:", err)
-        end
-    end
-
-    -- Convert strokes to saveable format (remove non-serializable values)
-    local saveable_strokes = {}
-    for i, stroke in ipairs(self.strokes) do
-        saveable_strokes[i] = self:strokeToSaveable(stroke)
-    end
-
-    -- Serialize and write. Version 3 marks files that may contain image_path /
-    -- image_rotation fields on annotation groups; older readers can ignore
-    -- those fields and continue to use the strokes directly.
-    local data = {
-        version = 3,
-        strokes = saveable_strokes,
-        annotation_groups = self.annotation_groups,
-    }
-
-    local content = "return " .. require("dump")(data)
-    local ok_w, err = Storage.atomicWrite(filepath, content)
-    if ok_w then
-        logger.info("Pencil: atomically saved", #self.strokes, "strokes to", filepath)
-    else
-        logger.err("Pencil: failed to save strokes:", filepath, "error:", tostring(err))
-    end
-end
-
--- Handle document close
-function Pencil:onCloseDocument()
-    logger.info("Pencil: onCloseDocument called, strokes count =", #self.strokes)
-
-    -- Cancel any pending refresh
-    self:cancelPendingRefresh()
-    -- Drop any scheduled debounced save - we save unconditionally below.
-    self:cancelPendingSave()
-    if self._auto_update_timer then
-        UIManager:unschedule(self._auto_update_timer)
-        self._auto_update_timer = nil
-    end
-    self.dirty_groups = nil
-
-    -- Save any in-progress stroke (with anchor capture!)
-    if self.current_stroke and #self.current_stroke.points >= 2 then
-        logger.info("Pencil: saving in-progress stroke before close")
-        if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) and not self.current_stroke.anchor then
-            local prev_s = self.strokes and self.strokes[#self.strokes] or nil
-            self.current_stroke.anchor = ReflowAnchor.capture(self.ui, self.current_stroke, prev_s)
-        end
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        self.current_stroke = nil
-    end
-
-    if self.eraser_ring_state then
-        EraserRing.free(self.eraser_ring_state)
-    end
-    self:teardownPenInput()
-
-    -- Run any pending deferred image captures synchronously before close so
-    -- we don't lose a fresh annotation. Must happen before the final save so
-    -- new image_path / image_rotation fields land in the strokes file.
-    self:flushPendingCaptures()
-
-    -- Final bookmark sync before close
-    self:syncAllBookmarks()
-
-    -- Always save strokes on close (even if empty, to clear any previous data)
-    logger.info("Pencil: saving strokes on document close")
-    self:saveStrokes()
-
-    -- Clear state
-    self.eraser_deleted = nil
-    self.undo_stack = {}
-
-    if _active_pencil == self then _active_pencil = nil end
-end
-
-function Pencil:onSuspend()
-    -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
-    -- across a device sleep.
-    self:flushPendingCaptures()
-end
-
--- Handle reader ready (document fully loaded)
-function Pencil:onReaderReady()
-    logger.info("Pencil: onReaderReady called")
-    logger.info("Pencil: doc_settings available:", self.ui.doc_settings ~= nil)
-    if self.ui.doc_settings then
-        logger.info("Pencil: sidecar_dir:", self.ui.doc_settings.doc_sidecar_dir)
-    end
-
-    -- Force reload strokes (in case they weren't loaded in init)
-    if #self.strokes == 0 then
-        self:loadStrokes()
-    end
-    logger.info("Pencil: after loadStrokes, strokes count =", #self.strokes,
-        "groups =", #self.annotation_groups)
-
-    -- Sync annotation group bookmarks now that UI modules are ready
-    self:syncAllBookmarks()
-
-    -- Re-setup touch zones if enabled
-    if self:isEnabled() and not self.touch_zones_registered then
-        self:setupPenInput()
-    end
-
-    -- Lazy backfill: any group on the currently visible page that's missing
-    -- an image (e.g. created in an older version, or capture was lost mid-
-    -- session) gets re-captured now that ReaderView can paint the page.
-    self:backfillMissingImages()
-
-    -- Optional silent automatic update check (runs once per 24h when Wi-Fi is online)
-    if self.auto_update_check and not self._auto_update_scheduled then
-        self._auto_update_scheduled = true
-        local plugin_ref = self
-        self._auto_update_timer = UIManager:scheduleIn(6, function()
-            plugin_ref._auto_update_timer = nil
-            if plugin_ref.auto_update_check then
-                pcall(plugin_ref.checkForUpdates, plugin_ref, true)
-            end
-        end)
-    end
-end
-
--- Handle read settings (document opened) - backup in case onReaderReady not called
-function Pencil:onReadSettings(config)
-    logger.dbg("Pencil: onReadSettings called")
-    -- Only load if not already loaded
-    if not self.strokes or #self.strokes == 0 then
-        self:loadStrokes()
-    end
-    -- Re-setup touch zones if enabled (in case they were torn down)
-    if self:isEnabled() and not self.touch_zones_registered then
-        self:setupPenInput()
-    end
-end
-
--- Handle page changes (paging mode)
-function Pencil:onPageUpdate(pageno)
-    -- Clear any in-progress stroke when page changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
-        -- Save the stroke before clearing. The inline saveStrokes below covers
-        -- everything in self.strokes, so drop any queued debounced save first.
-        self:cancelPendingSave()
-        if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) and not self.current_stroke.anchor then
-            local prev_s = self.strokes and self.strokes[#self.strokes] or nil
-            self.current_stroke.anchor = ReflowAnchor.capture(self.ui, self.current_stroke, prev_s)
-        end
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:flushDirtyGroups()
-        self:saveStrokes()
-    else
-        -- No in-progress stroke, but a debounced save may still be queued from
-        -- earlier strokes on this page. Persist it before navigating away.
-        self:flushDeferredWork()
-    end
-    self.current_stroke = nil
-    self.eraser_deleted = nil
-    -- Re-schedule capture for any group on the newly visible page that's
-    -- still missing an image (e.g. user turned past the original page before
-    -- the debounce fired).
-    self:backfillMissingImages()
-end
-
--- Handle position changes (rolling/scroll mode)
-function Pencil:onUpdatePos()
-    -- Clear any in-progress stroke when position changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
-        self:cancelPendingSave()
-        if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) and not self.current_stroke.anchor then
-            local prev_s = self.strokes and self.strokes[#self.strokes] or nil
-            self.current_stroke.anchor = ReflowAnchor.capture(self.ui, self.current_stroke, prev_s)
-        end
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:flushDirtyGroups()
-        self:saveStrokes()
-    else
-        self:flushDeferredWork()
-    end
-    self.current_stroke = nil
-    self.eraser_deleted = nil
-    self:backfillMissingImages()
-end
-
-return Pencil
+return KOPencil

@@ -123,6 +123,7 @@ function ToggleSwitch.buildRow(opts)
         callback = opts.callback,
         handle_tap = false,
         accent_color = opts.accent_color,
+        show_parent = opts.show_parent,
     }
 
     local title_w = TextWidget:new{

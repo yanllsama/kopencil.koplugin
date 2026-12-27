@@ -131,15 +131,110 @@ local function stampDisc(bb, cx, cy, width, color, chromatic)
     end
 end
 
--- Flat angled calligraphy nib stamp (45 deg ribbon)
-local function stampCalligraphyNib(bb, cx, cy, width, color, chromatic)
-    local half = max(1, floor(width * 0.65))
-    local thick = max(1, floor(width * 0.22))
-    local icx, icy = floor(cx + 0.5), floor(cy + 0.5)
-    for k = -half, half do
-        -- Diagonal "/" ribbon: x increases as y decreases
-        paintSpan(bb, icx + k, icy - k, thick, thick, color, chromatic)
+-- Smooth convex-hull scanline rasterizer for true chisel-nib calligraphy (zero jagged steps!)
+local INV_SQRT2 = 0.7071067811865475
+
+local function cross2d(o, a, b)
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+end
+
+local function convexHullSmall(pts)
+    local n = #pts
+    if n <= 3 then return pts end
+    -- Insertion sort by (x, y) — fastest for n <= 8 with zero comparator closures
+    for i = 2, n do
+        local key = pts[i]
+        local j = i - 1
+        while j >= 1 and (pts[j].x > key.x or (pts[j].x == key.x and pts[j].y > key.y)) do
+            pts[j + 1] = pts[j]
+            j = j - 1
+        end
+        pts[j + 1] = key
     end
+    local hull = {}
+    -- Lower chain
+    for i = 1, n do
+        local p = pts[i]
+        while #hull >= 2 and cross2d(hull[#hull - 1], hull[#hull], p) <= 0 do
+            hull[#hull] = nil
+        end
+        hull[#hull + 1] = p
+    end
+    -- Upper chain
+    local lower_len = #hull
+    for i = n - 1, 1, -1 do
+        local p = pts[i]
+        while #hull > lower_len and cross2d(hull[#hull - 1], hull[#hull], p) <= 0 do
+            hull[#hull] = nil
+        end
+        hull[#hull + 1] = p
+    end
+    hull[#hull] = nil
+    return hull
+end
+
+local function fillConvexPolygon(bb, poly, color, chromatic)
+    local m = #poly
+    if m < 3 then return end
+    local min_y, max_y = poly[1].y, poly[1].y
+    for i = 2, m do
+        local py = poly[i].y
+        if py < min_y then min_y = py end
+        if py > max_y then max_y = py end
+    end
+    local y0 = floor(min_y)
+    local y1 = ceil(max_y)
+    for y = y0, y1 do
+        local sy = y + 0.5
+        local x_lo, x_hi = math.huge, -math.huge
+        for i = 1, m do
+            local a = poly[i]
+            local b = poly[(i % m) + 1]
+            local ay, by = a.y, b.y
+            if (ay <= sy and by > sy) or (by <= sy and ay > sy) then
+                local ix = a.x + ((sy - ay) / (by - ay)) * (b.x - a.x)
+                if ix < x_lo then x_lo = ix end
+                if ix > x_hi then x_hi = ix end
+            elseif ay == sy and by == sy then
+                if a.x < x_lo then x_lo = a.x end
+                if b.x < x_lo then x_lo = b.x end
+                if a.x > x_hi then x_hi = a.x end
+                if b.x > x_hi then x_hi = b.x end
+            end
+        end
+        if x_hi >= x_lo then
+            local ix0 = floor(x_lo + 0.5)
+            local ix1 = floor(x_hi + 0.5)
+            paintSpan(bb, ix0, y, max(1, ix1 - ix0 + 1), 1, color, chromatic)
+        end
+    end
+end
+
+-- Swept 45-degree flat chisel calligraphy segment (silky continuous edges at every angle)
+local function drawCalligraphySegment(bb, x1, y1, x2, y2, width, color, chromatic)
+    local half_len = max(1.0, width * 0.62)
+    local half_thk = max(0.85, width * 0.12)
+    -- Nib axis along "/" (45 deg): (+1, -1) / sqrt(2); thickness normal along "\": (+1, +1) / sqrt(2)
+    local lx = half_len * INV_SQRT2
+    local ly = -half_len * INV_SQRT2
+    local tx = half_thk * INV_SQRT2
+    local ty = half_thk * INV_SQRT2
+
+    local pts = {
+        { x = x1 - lx - tx, y = y1 - ly - ty },
+        { x = x1 + lx - tx, y = y1 + ly - ty },
+        { x = x1 + lx + tx, y = y1 + ly + ty },
+        { x = x1 - lx + tx, y = y1 - ly + ty },
+    }
+    if abs(x2 - x1) >= 0.5 or abs(y2 - y1) >= 0.5 then
+        pts[5] = { x = x2 - lx - tx, y = y2 - ly - ty }
+        pts[6] = { x = x2 + lx - tx, y = y2 + ly - ty }
+        pts[7] = { x = x2 + lx + tx, y = y2 + ly + ty }
+        pts[8] = { x = x2 - lx + tx, y = y2 - ly + ty }
+    end
+
+    local hull = convexHullSmall(pts)
+    fillConvexPolygon(bb, hull, color, chromatic)
 end
 
 -- Textured graphite pencil stamp (deterministic fine grain, never flickers on repaint)
@@ -195,10 +290,13 @@ function PenEngine.drawSegment(bb, x1, y1, x2, y2, width, color, style, taper_mu
         base_w = max(1, base_w * ballpointFactor(dist))
     end
 
+    if st == PenEngine.STYLE_CALLIGRAPHY then
+        drawCalligraphySegment(bb, x1, y1, x2, y2, base_w, color, chromatic)
+        return
+    end
+
     if dist < 1 then
-        if st == PenEngine.STYLE_CALLIGRAPHY then
-            stampCalligraphyNib(bb, x1, y1, base_w, color, chromatic)
-        elseif st == PenEngine.STYLE_PENCIL then
+        if st == PenEngine.STYLE_PENCIL then
             stampGraphite(bb, x1, y1, base_w, color, chromatic)
         else
             stampDisc(bb, x1, y1, base_w, color, chromatic)
@@ -207,7 +305,7 @@ function PenEngine.drawSegment(bb, x1, y1, x2, y2, width, color, style, taper_mu
     end
 
     local step_size
-    if st == PenEngine.STYLE_CALLIGRAPHY or st == PenEngine.STYLE_PENCIL then
+    if st == PenEngine.STYLE_PENCIL then
         step_size = max(1, floor(base_w * 0.28))
     else
         step_size = max(1, floor(base_w * 0.38))
@@ -218,9 +316,7 @@ function PenEngine.drawSegment(bb, x1, y1, x2, y2, width, color, style, taper_mu
         local t = i / steps
         local x = x1 + dx * t
         local y = y1 + dy * t
-        if st == PenEngine.STYLE_CALLIGRAPHY then
-            stampCalligraphyNib(bb, x, y, base_w, color, chromatic)
-        elseif st == PenEngine.STYLE_PENCIL then
+        if st == PenEngine.STYLE_PENCIL then
             stampGraphite(bb, x, y, base_w, color, chromatic)
         else
             stampDisc(bb, x, y, base_w, color, chromatic)

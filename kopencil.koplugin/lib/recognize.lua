@@ -1,14 +1,13 @@
 --[[--
-Hold-to-Straighten Shape & Line Recognizer for KOPencil (kopencil.koplugin) — Author: yanllsama.
-Inspired by ink-away's hold-to-straighten workflow, adapted cleanly for Pencil's
-`{ {x=..., y=...}, ... }` stroke point format.
+Geometric Hold-to-Straighten Recognizer for KOPencil (kopencil.koplugin) — Author: yanllsama.
 
-Recognizes:
-  - Straight lines (snaps to exact horizontal/vertical within ~8 degrees)
-  - Closed rectangles (axis-aligned)
-  - Closed ellipses / circles
-  - Closed triangles
-Leaves normal handwriting, curves, and scribbles untouched (returns nil).
+Classifies freehand strokes into clean geometric primitives when the user pauses
+the stylus tip at the end of a stroke:
+  - Straight line ("line") — auto-levels within ~12 degrees to horizontal/vertical
+  - Circle or ellipse ("ellipse") — snaps near-circles to exact circles
+  - Rectangle or square ("rect") — snaps near-squares to exact squares
+  - Triangle ("triangle") — detects 3-corner closed polygons via Ramer-Douglas-Peucker
+Returns nil for normal handwriting, curves, and scribbles.
 
 LuaJIT / Lua 5.1 compatible.
 @module kopencil.lib.recognize
@@ -19,248 +18,286 @@ local cos, sin, pi = math.cos, math.sin, math.pi
 
 local Recognize = {}
 
-local function dist(ax, ay, bx, by)
-    local dx, dy = bx - ax, by - ay
-    return sqrt(dx * dx + dy * dy)
+local function hypot2(ax, ay, bx, by)
+    local ux, uy = bx - ax, by - ay
+    return ux * ux + uy * uy
 end
 
-local function pathLength(pts)
-    local L = 0
-    for i = 2, #pts do
-        L = L + dist(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y)
+local function segmentLength(ax, ay, bx, by)
+    return sqrt(hypot2(ax, ay, bx, by))
+end
+
+-- Squared perpendicular distance from point (px, py) to finite segment A-B
+local function pointToSegmentSq(px, py, ax, ay, bx, by)
+    local sx, sy = bx - ax, by - ay
+    local seg_sq = sx * sx + sy * sy
+    if seg_sq < 1e-9 then
+        return hypot2(px, py, ax, ay)
     end
-    return L
-end
-
-local function maxPerpDist(pts, ax, ay, bx, by)
-    local vx, vy = bx - ax, by - ay
-    local len = sqrt(vx * vx + vy * vy)
-    if len < 1e-6 then return 0 end
-    local inv = 1 / len
-    local m = 0
-    for i = 1, #pts do
-        local d = abs((pts[i].y - ay) * vx - (pts[i].x - ax) * vy) * inv
-        if d > m then m = d end
+    local proj = ((px - ax) * sx + (py - ay) * sy) / seg_sq
+    if proj < 0 then
+        proj = 0
+    elseif proj > 1 then
+        proj = 1
     end
-    return m
+    local cx = ax + sx * proj
+    local cy = ay + sy * proj
+    return hypot2(px, py, cx, cy)
 end
 
-local function bounds(pts)
-    local x0, y0, x1, y1 = pts[1].x, pts[1].y, pts[1].x, pts[1].y
+-- Measure polyline arc length and axis-aligned bounding box in a single pass
+local function analyzeStroke(pts)
+    local first = pts[1]
+    local min_x, min_y = first.x, first.y
+    local max_x, max_y = first.x, first.y
+    local arc_len = 0
     for i = 2, #pts do
+        local prev, cur = pts[i - 1], pts[i]
+        arc_len = arc_len + segmentLength(prev.x, prev.y, cur.x, cur.y)
+        if cur.x < min_x then min_x = cur.x end
+        if cur.y < min_y then min_y = cur.y end
+        if cur.x > max_x then max_x = cur.x end
+        if cur.y > max_y then max_y = cur.y end
+    end
+    return arc_len, min_x, min_y, max_x, max_y
+end
+
+-- Maximum perpendicular deviation of points from the chord connecting pts[1] and pts[#pts]
+local function maxChordDeviation(pts, ax, ay, bx, by)
+    local ux, uy = bx - ax, by - ay
+    local chord_sq = ux * ux + uy * uy
+    if chord_sq < 1e-9 then return 0 end
+    local peak_sq = 0
+    for i = 2, #pts - 1 do
         local p = pts[i]
-        if p.x < x0 then x0 = p.x end
-        if p.y < y0 then y0 = p.y end
-        if p.x > x1 then x1 = p.x end
-        if p.y > y1 then y1 = p.y end
+        local cross = (p.y - ay) * ux - (p.x - ax) * uy
+        local perp_sq = (cross * cross) / chord_sq
+        if perp_sq > peak_sq then peak_sq = perp_sq end
     end
-    return x0, y0, x1, y1
+    return sqrt(peak_sq)
 end
 
-local function snapLineEnds(x0, y0, x1, y1)
-    local adx, ady = abs(x1 - x0), abs(y1 - y0)
-    -- Snap within ~12 degrees (tan(12 deg) ~= 0.21) for crisp horizontal/vertical lines & highlights
-    if ady <= 0.21 * adx then
-        local my = floor((y0 + y1) * 0.5 + 0.5)
-        y0, y1 = my, my
-    elseif adx <= 0.21 * ady then
-        local mx = floor((x0 + x1) * 0.5 + 0.5)
-        x0, x1 = mx, mx
-    end
-    return floor(x0 + 0.5), floor(y0 + 0.5), floor(x1 + 0.5), floor(y1 + 0.5)
-end
-
--- Build clean line points (densified slightly for eraser hit-testing)
-local function makeLinePoints(x0, y0, x1, y1)
-    local d = dist(x0, y0, x1, y1)
-    local steps = max(2, floor(d / 16))
-    local out = {}
-    for i = 0, steps do
-        local t = i / steps
-        out[#out + 1] = {
-            x = floor(x0 + (x1 - x0) * t + 0.5),
-            y = floor(y0 + (y1 - y0) * t + 0.5),
+-- Resample a straight segment every ~16px so the eraser hits smoothly along its length
+local function sampleSegment(ax, ay, bx, by)
+    local length = segmentLength(ax, ay, bx, by)
+    local slices = max(2, floor(length / 16))
+    local res = {}
+    for step = 0, slices do
+        local ratio = step / slices
+        res[#res + 1] = {
+            x = floor(ax + (bx - ax) * ratio + 0.5),
+            y = floor(ay + (by - ay) * ratio + 0.5),
         }
     end
-    return out
+    return res
 end
 
--- Build clean rectangle or square points (snaps near-squares to exact squares!)
-local function makeRectPoints(x0, y0, x1, y1)
-    local bw, bh = x1 - x0, y1 - y0
-    if abs(bw - bh) <= max(bw, bh) * 0.18 then
-        local side = floor((bw + bh) * 0.5 + 0.5)
-        local cx = (x0 + x1) * 0.5
-        local cy = (y0 + y1) * 0.5
+-- Snap nearly horizontal or vertical lines cleanly to the nearest axis (~12 deg)
+local function levelEndpoints(ax, ay, bx, by)
+    local span_x = abs(bx - ax)
+    local span_y = abs(by - ay)
+    if span_y <= span_x * 0.2125 then
+        local mid_y = floor((ay + by) * 0.5 + 0.5)
+        ay, by = mid_y, mid_y
+    elseif span_x <= span_y * 0.2125 then
+        local mid_x = floor((ax + bx) * 0.5 + 0.5)
+        ax, bx = mid_x, mid_x
+    end
+    return floor(ax + 0.5), floor(ay + 0.5), floor(bx + 0.5), floor(by + 0.5)
+end
+
+-- Build closed polygon path from ordered vertex list
+local function sampleClosedPolygon(vertices)
+    local res = {}
+    local n = #vertices
+    for idx = 1, n do
+        local a = vertices[idx]
+        local b = vertices[(idx % n) + 1]
+        local edge = sampleSegment(a.x, a.y, b.x, b.y)
+        local start_i = (idx == 1) and 1 or 2
+        for j = start_i, #edge do
+            res[#res + 1] = edge[j]
+        end
+    end
+    return res
+end
+
+local function buildRectangle(x0, y0, x1, y1)
+    local w, h = x1 - x0, y1 - y0
+    if abs(w - h) <= max(w, h) * 0.18 then
+        local side = floor((w + h) * 0.5 + 0.5)
+        local cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
         x0 = floor(cx - side * 0.5 + 0.5)
         y0 = floor(cy - side * 0.5 + 0.5)
-        x1 = x0 + side
-        y1 = y0 + side
+        x1, y1 = x0 + side, y0 + side
     end
-    local out = {}
-    local corners = {
+    return sampleClosedPolygon({
         { x = x0, y = y0 },
         { x = x1, y = y0 },
         { x = x1, y = y1 },
         { x = x0, y = y1 },
-        { x = x0, y = y0 },
-    }
-    for c = 1, 4 do
-        local seg = makeLinePoints(corners[c].x, corners[c].y, corners[c + 1].x, corners[c + 1].y)
-        for i = (c == 1 and 1 or 2), #seg do
-            out[#out + 1] = seg[i]
-        end
-    end
-    return out
+    })
 end
 
--- Build clean closed triangle points
-local function makeTrianglePoints(v1, v2, v3)
-    local out = {}
-    local verts = { v1, v2, v3, v1 }
-    for c = 1, 3 do
-        local seg = makeLinePoints(verts[c].x, verts[c].y, verts[c + 1].x, verts[c + 1].y)
-        for i = (c == 1 and 1 or 2), #seg do
-            out[#out + 1] = seg[i]
-        end
-    end
-    return out
-end
-
--- Distance from point (px, py) to segment (ax, ay)-(bx, by)
-local function distPointToSeg(px, py, ax, ay, bx, by)
-    local vx, vy = bx - ax, by - ay
-    local l2 = vx * vx + vy * vy
-    if l2 <= 1e-6 then return dist(px, py, ax, ay) end
-    local t = ((px - ax) * vx + (py - ay) * vy) / l2
-    if t < 0 then t = 0 elseif t > 1 then t = 1 end
-    return dist(px, py, ax + vx * t, ay + vy * t)
-end
-
--- Build clean ellipse / circle points
-local function makeEllipsePoints(cx, cy, rx, ry)
-    -- If almost circular, snap to exact circle
+local function buildEllipse(cx, cy, rx, ry)
     if abs(rx - ry) <= max(rx, ry) * 0.18 then
-        local r = (rx + ry) * 0.5
-        rx, ry = r, r
+        local avg_r = (rx + ry) * 0.5
+        rx, ry = avg_r, avg_r
     end
-    local steps = max(28, min(72, floor((rx + ry) * 0.6)))
-    local out = {}
-    for i = 0, steps do
-        local a = (i / steps) * 2 * pi
-        out[#out + 1] = {
-            x = floor(cx + rx * cos(a) + 0.5),
-            y = floor(cy + ry * sin(a) + 0.5),
+    local segments = max(28, min(72, floor((rx + ry) * 0.6)))
+    local res = {}
+    for i = 0, segments do
+        local theta = (i / segments) * (2 * pi)
+        res[#res + 1] = {
+            x = floor(cx + rx * cos(theta) + 0.5),
+            y = floor(cy + ry * sin(theta) + 0.5),
         }
     end
-    return out
+    return res
 end
 
--- Distance from point (px, py) to nearest edge of rectangle [x0, y0, x1, y1]
-local function distToRectEdge(px, py, x0, y0, x1, y1)
-    local dx = min(abs(px - x0), abs(px - x1))
-    local dy = min(abs(py - y0), abs(py - y1))
-    return min(dx, dy)
+-- Iterative Ramer-Douglas-Peucker simplification for corner extraction
+local function simplifyRDP(pts, i_start, i_end, eps_sq, out)
+    local a, b = pts[i_start], pts[i_end]
+    local far_idx = -1
+    local far_sq = -1
+    for i = i_start + 1, i_end - 1 do
+        local p = pts[i]
+        local d_sq = pointToSegmentSq(p.x, p.y, a.x, a.y, b.x, b.y)
+        if d_sq > far_sq then
+            far_sq = d_sq
+            far_idx = i
+        end
+    end
+    if far_sq > eps_sq and far_idx > i_start then
+        simplifyRDP(pts, i_start, far_idx, eps_sq, out)
+        simplifyRDP(pts, far_idx, i_end, eps_sq, out)
+    else
+        out[#out + 1] = b
+    end
 end
 
---- Detect whether a stroke should be straightened into a clean line, rectangle, or ellipse.
+-- Extract dominant 3 vertices for triangle scoring (RDP first, extremal fallback)
+local function findTriangleCorners(pts, cx, cy, diag)
+    -- Try RDP on closed loop to see if it naturally reduces to 3 dominant corners
+    local eps = max(8, diag * 0.09)
+    local reduced = { pts[1] }
+    simplifyRDP(pts, 1, #pts, eps * eps, reduced)
+    -- Drop duplicate closing vertex if near start
+    if #reduced >= 2 and hypot2(reduced[1].x, reduced[1].y, reduced[#reduced].x, reduced[#reduced].y) <= (diag * 0.28) ^ 2 then
+        reduced[#reduced] = nil
+    end
+    if #reduced == 3 then
+        return reduced[1], reduced[2], reduced[3]
+    end
+
+    -- Extremal 3-vertex fallback: farthest from centroid, farthest from v1, farthest from edge v1-v2
+    local v1, best1 = pts[1], -1
+    for i = 1, #pts do
+        local d = hypot2(pts[i].x, pts[i].y, cx, cy)
+        if d > best1 then best1 = d; v1 = pts[i] end
+    end
+    local v2, best2 = pts[1], -1
+    for i = 1, #pts do
+        local d = hypot2(pts[i].x, pts[i].y, v1.x, v1.y)
+        if d > best2 then best2 = d; v2 = pts[i] end
+    end
+    local v3, best3 = pts[1], -1
+    for i = 1, #pts do
+        local d = pointToSegmentSq(pts[i].x, pts[i].y, v1.x, v1.y, v2.x, v2.y)
+        if d > best3 then best3 = d; v3 = pts[i] end
+    end
+    return v1, v2, v3
+end
+
+--- Inspect a completed stroke and return a snapped geometric shape if matched.
 -- @param pts array of {x=..., y=...}
--- @return new_pts, shape_kind  (or nil if it looks like freehand writing/scribble)
+-- @return snapped_pts, kind ("line"|"ellipse"|"rect"|"triangle") or nil
 function Recognize.detect(pts)
-    if not pts or #pts < 4 then return nil end
+    local n = pts and #pts or 0
+    if n < 4 then return nil end
 
-    local L = pathLength(pts)
-    if L < 24 then return nil end
+    local arc_len, min_x, min_y, max_x, max_y = analyzeStroke(pts)
+    if arc_len < 24 then return nil end
 
-    local p0 = pts[1]
-    local p1 = pts[#pts]
-    local chord = dist(p0.x, p0.y, p1.x, p1.y)
-    local x0, y0, x1, y1 = bounds(pts)
-    local bw, bh = x1 - x0, y1 - y0
+    local bw, bh = max_x - min_x, max_y - min_y
     local diag = sqrt(bw * bw + bh * bh)
     if diag < 20 then return nil end
 
-    -- 1. STRAIGHT LINE check
-    -- Chord is close to total length and perpendicular deviation is small.
-    if chord >= 24 and chord >= L * 0.86 then
-        local dev = maxPerpDist(pts, p0.x, p0.y, p1.x, p1.y)
-        local tol = max(10, chord * 0.08)
-        if dev <= tol then
-            local sx0, sy0, sx1, sy1 = snapLineEnds(p0.x, p0.y, p1.x, p1.y)
-            return makeLinePoints(sx0, sy0, sx1, sy1), "line"
+    local start_p, end_p = pts[1], pts[n]
+    local chord = segmentLength(start_p.x, start_p.y, end_p.x, end_p.y)
+
+    -- 1. Open Straight Line
+    if chord >= 24 and chord >= arc_len * 0.86 then
+        local max_dev = maxChordDeviation(pts, start_p.x, start_p.y, end_p.x, end_p.y)
+        if max_dev <= max(10, chord * 0.08) then
+            local ax, ay, bx, by = levelEndpoints(start_p.x, start_p.y, end_p.x, end_p.y)
+            return sampleSegment(ax, ay, bx, by), "line"
         end
     end
 
-    -- 2. CLOSED SHAPE checks (start and end meet within 36% of diagonal — natural hand tolerance!)
-    local closed_gap = max(36, diag * 0.36)
-    if chord <= closed_gap and bw >= 22 and bh >= 22 and L >= 2 * (bw + bh) * 0.58 then
-        local cx = (x0 + x1) * 0.5
-        local cy = (y0 + y1) * 0.5
-        local rx = bw * 0.5
-        local ry = bh * 0.5
+    -- 2. Closed Geometric Primitives (Circle/Ellipse, Rectangle/Square, Triangle)
+    local close_tol = max(36, diag * 0.36)
+    if chord > close_tol or bw < 22 or bh < 22 or arc_len < (bw + bh) * 1.16 then
+        return nil
+    end
 
-        -- 2a. ELLIPSE / CIRCLE check: measure normalized radial error
-        local rad_err_sum = 0
-        local rad_err_max = 0
-        for i = 1, #pts do
-            local nx = (pts[i].x - cx) / max(1, rx)
-            local ny = (pts[i].y - cy) / max(1, ry)
-            local r = sqrt(nx * nx + ny * ny)
-            local err = abs(r - 1.0)
-            rad_err_sum = rad_err_sum + err
-            if err > rad_err_max then rad_err_max = err end
-        end
-        local mean_rad_err = rad_err_sum / #pts
+    local cx = (min_x + max_x) * 0.5
+    local cy = (min_y + max_y) * 0.5
+    local rx = max(1, bw * 0.5)
+    local ry = max(1, bh * 0.5)
+    local min_side = max(1, min(bw, bh))
 
-        -- 2b. RECTANGLE / SQUARE check: measure average distance to bounding box edges
-        local rect_err_sum = 0
-        for i = 1, #pts do
-            rect_err_sum = rect_err_sum + distToRectEdge(pts[i].x, pts[i].y, x0, y0, x1, y1)
-        end
-        local mean_rect_err = (rect_err_sum / #pts) / max(1, min(bw, bh))
+    -- Score 2a: Normalized radial error against bounding ellipse
+    local ellipse_sum, ellipse_peak = 0, 0
+    -- Score 2b: Mean distance to nearest bounding-box wall
+    local box_sum = 0
+    for i = 1, n do
+        local p = pts[i]
+        local ex = (p.x - cx) / rx
+        local ey = (p.y - cy) / ry
+        local r_err = abs(sqrt(ex * ex + ey * ey) - 1.0)
+        ellipse_sum = ellipse_sum + r_err
+        if r_err > ellipse_peak then ellipse_peak = r_err end
 
-        -- 2c. TRIANGLE check: find 3 extreme vertices (v1 farthest from center, v2 farthest from v1, v3 farthest from v1-v2)
-        local v1, d1 = pts[1], -1
-        for i = 1, #pts do
-            local d = dist(pts[i].x, pts[i].y, cx, cy)
-            if d > d1 then d1 = d; v1 = pts[i] end
-        end
-        local v2, d2 = pts[1], -1
-        for i = 1, #pts do
-            local d = dist(pts[i].x, pts[i].y, v1.x, v1.y)
-            if d > d2 then d2 = d; v2 = pts[i] end
-        end
-        local v3, d3 = pts[1], -1
-        for i = 1, #pts do
-            local d = distPointToSeg(pts[i].x, pts[i].y, v1.x, v1.y, v2.x, v2.y)
-            if d > d3 then d3 = d; v3 = pts[i] end
-        end
-        local tri_err = math.huge
-        if d2 >= diag * 0.45 and d3 >= min(bw, bh) * 0.35 then
-            local tsum = 0
-            for i = 1, #pts do
-                local p = pts[i]
-                local e1 = distPointToSeg(p.x, p.y, v1.x, v1.y, v2.x, v2.y)
-                local e2 = distPointToSeg(p.x, p.y, v2.x, v2.y, v3.x, v3.y)
-                local e3 = distPointToSeg(p.x, p.y, v3.x, v3.y, v1.x, v1.y)
-                tsum = tsum + min(e1, min(e2, e3))
-            end
-            tri_err = (tsum / #pts) / max(1, min(bw, bh))
-        end
+        local wall_x = min(abs(p.x - min_x), abs(p.x - max_x))
+        local wall_y = min(abs(p.y - min_y), abs(p.y - max_y))
+        box_sum = box_sum + min(wall_x, wall_y)
+    end
+    local ellipse_score = ellipse_sum / n
+    local box_score = (box_sum / n) / min_side
 
-        if tri_err < 0.11 and tri_err < mean_rect_err * 0.85 and tri_err < mean_rad_err * 0.85 then
-            return makeTrianglePoints(
-                { x = floor(v1.x + 0.5), y = floor(v1.y + 0.5) },
-                { x = floor(v2.x + 0.5), y = floor(v2.y + 0.5) },
-                { x = floor(v3.x + 0.5), y = floor(v3.y + 0.5) }
-            ), "triangle"
+    -- Score 2c: Triangle fit using 3 dominant corners
+    local v1, v2, v3 = findTriangleCorners(pts, cx, cy, diag)
+    local base_len = segmentLength(v1.x, v1.y, v2.x, v2.y)
+    local height_len = sqrt(pointToSegmentSq(v3.x, v3.y, v1.x, v1.y, v2.x, v2.y))
+    local tri_score = math.huge
+    if base_len >= diag * 0.45 and height_len >= min_side * 0.35 then
+        local tri_sum = 0
+        for i = 1, n do
+            local p = pts[i]
+            local d1 = pointToSegmentSq(p.x, p.y, v1.x, v1.y, v2.x, v2.y)
+            local d2 = pointToSegmentSq(p.x, p.y, v2.x, v2.y, v3.x, v3.y)
+            local d3 = pointToSegmentSq(p.x, p.y, v3.x, v3.y, v1.x, v1.y)
+            tri_sum = tri_sum + sqrt(min(d1, min(d2, d3)))
         end
-        if mean_rad_err < 0.22 and rad_err_max < 0.48 and mean_rad_err < mean_rect_err * 1.15 then
-            return makeEllipsePoints(cx, cy, rx, ry), "ellipse"
-        end
-        if mean_rect_err < 0.16 then
-            return makeRectPoints(floor(x0 + 0.5), floor(y0 + 0.5), floor(x1 + 0.5), floor(y1 + 0.5)), "rect"
-        end
+        tri_score = (tri_sum / n) / min_side
+    end
+
+    if tri_score < 0.11 and tri_score < box_score * 0.85 and tri_score < ellipse_score * 0.85 then
+        return sampleClosedPolygon({
+            { x = floor(v1.x + 0.5), y = floor(v1.y + 0.5) },
+            { x = floor(v2.x + 0.5), y = floor(v2.y + 0.5) },
+            { x = floor(v3.x + 0.5), y = floor(v3.y + 0.5) },
+        }), "triangle"
+    end
+
+    if ellipse_score < 0.22 and ellipse_peak < 0.48 and ellipse_score < box_score * 1.15 then
+        return buildEllipse(cx, cy, rx, ry), "ellipse"
+    end
+
+    if box_score < 0.16 then
+        return buildRectangle(floor(min_x + 0.5), floor(min_y + 0.5), floor(max_x + 0.5), floor(max_y + 0.5)), "rect"
     end
 
     return nil

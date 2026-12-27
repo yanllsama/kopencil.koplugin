@@ -37,7 +37,7 @@ function Updater.getCurrentVersion(plugin_dir)
             return meta.version
         end
     end
-    return "1.02"
+    return "1.03"
 end
 
 --- Parse a version string like "v1.02", "1.10.3", "v2.0" into a numeric array.
@@ -215,7 +215,7 @@ end
 function Updater.fetchLatestRelease(current_ver)
     local ok, body = httpGet(Updater.API_URL, {
         ["Accept"] = "application/vnd.github+json",
-        ["User-Agent"] = "KOPencil-KOReader/" .. tostring(current_ver or "1.02"),
+        ["User-Agent"] = "KOPencil-KOReader/" .. tostring(current_ver or "1.03"),
     }, nil)
     if not ok then
         return nil, body
@@ -301,6 +301,7 @@ local function extractZip(zip_path, dest_dir)
     if ok_arc and Archiver and Archiver.Reader then
         local reader = Archiver.Reader:new()
         if reader:open(zip_path) then
+            local extracted_count = 0
             local ok_ext = pcall(function()
                 for entry in reader:iterate() do
                     if entry and entry.path then
@@ -312,14 +313,16 @@ local function extractZip(zip_path, dest_dir)
                             else
                                 local parent = full:match("^(.*)/[^/]+$")
                                 if parent then ensureDir(parent) end
-                                reader:extractToPath(full)
+                                if reader:extractToPath(entry.path, full) then
+                                    extracted_count = extracted_count + 1
+                                end
                             end
                         end
                     end
                 end
             end)
             pcall(reader.close, reader)
-            if ok_ext then return true end
+            if ok_ext and extracted_count > 0 then return true end
         end
     end
     -- Fallback: system unzip command (available on Linux/Kobo/Kindle)
@@ -369,7 +372,7 @@ function Updater.downloadAndInstall(release, plugin_dir, current_ver)
     removeDirRecursive(stage_dir)
 
     local ok_dl, dl_err = httpGet(release.zip_url, {
-        ["User-Agent"] = "KOPencil-KOReader/" .. tostring(current_ver or "1.02"),
+        ["User-Agent"] = "KOPencil-KOReader/" .. tostring(current_ver or "1.03"),
     }, zip_path)
     if not ok_dl then
         os.remove(zip_path)

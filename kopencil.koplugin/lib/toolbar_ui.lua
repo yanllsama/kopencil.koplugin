@@ -2,7 +2,7 @@
 Soft, Modern, Clean Drawing Palette & Floating Pill Dock for KOPencil (kopencil.koplugin) — Author: yanllsama.
 
 v2.71 Upgrades:
-- Smooth Ink-Away style dragging for PopupPanel (InputContainer wrapping MovableContainer).
+- Native direct-positioned floating PopupPanel with smooth throttled dragging and zero-flash updates.
 - Pen Type picker opens directly over the PopupPanel with a top-right Close (×) button.
 - Preset 10 colors are strictly immutable; saved colors from the Color Spectrum appear in a
   dedicated "My Saved Colors" section (tap to apply, hold to delete).
@@ -32,9 +32,9 @@ local ImageWidget = require("ui/widget/imagewidget")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local LineWidget = require("ui/widget/linewidget")
-local MovableContainer = require("ui/widget/container/movablecontainer")
 local PenCase = require("lib/pen_case")
 local PenEngine = require("lib/pen_engine")
+local RightContainer = require("ui/widget/container/rightcontainer")
 local SliderWidget = require("lib/slider")
 local TextWidget = require("ui/widget/textwidget")
 local ToggleSwitch = require("lib/toggle_switch")
@@ -572,7 +572,7 @@ local function showDockedColorPopover(plugin, tr, dock_ref)
 end
 
 -- ============================================================================
--- 1. Soft Modern Floating Palette (Ink-Away style smooth MovableContainer!)
+-- 1. Soft Modern Floating Palette (Native Direct-Positioned Floating Window)
 -- ============================================================================
 
 local PopupPanel = InputContainer:extend{
@@ -586,6 +586,7 @@ local PopupPanel = InputContainer:extend{
 }
 
 function PopupPanel:buildFrame()
+    self._slider_widget = nil
     if self.pencil and self.pencil.modern_ui_enabled then
         return self:buildModernFrame()
     end
@@ -773,7 +774,7 @@ function PopupPanel:buildModernFrame()
             table.insert(right_inner, VerticalSpan:new{ width = s(12) })
         end
 
-        -- Width slider
+        -- Width slider (NeoSlider fluency engine: 20ms fast dirty strip + zero-overlap value box)
         local min_w = is_eraser and 8 or 1
         local max_w = is_eraser and 60 or 15
         local size_lbl = TextWidget:new{
@@ -784,11 +785,28 @@ function PopupPanel:buildModernFrame()
             text = tostring(cur_width) .. " px",
             face = sec_face, bold = true, fgcolor = CHARCOAL,
         }
+        local sample_val = TextWidget:new{
+            text = tostring(max_w) .. " px",
+            face = sec_face, bold = true,
+        }
+        local val_box_w = sample_val:getSize().w + s(4)
+        local val_box_h = math.max(size_lbl:getSize().h, size_val:getSize().h)
+        sample_val:free()
+        local val_box = RightContainer:new{
+            dimen = Geom:new{ w = val_box_w, h = val_box_h },
+            size_val,
+        }
+        local orig_val_paint = val_box.paintTo
+        val_box.paintTo = function(self, bb, x, y)
+            self._paint_x = x
+            self._paint_y = y
+            return orig_val_paint(self, bb, x, y)
+        end
         table.insert(right_inner, HorizontalGroup:new{
             align = "center",
             size_lbl,
-            HorizontalSpan:new{ width = math.max(0, inner_w - size_lbl:getSize().w - size_val:getSize().w) },
-            size_val,
+            HorizontalSpan:new{ width = math.max(0, inner_w - size_lbl:getSize().w - val_box_w) },
+            val_box,
         })
         table.insert(right_inner, VerticalSpan:new{ width = s(8) })
         local step_sz = s(36)
@@ -797,12 +815,19 @@ function PopupPanel:buildModernFrame()
             width = math.max(60, inner_w - step_sz * 2 - s(14)),
             height = s(26),
             min_val = min_w, max_val = max_w, value = cur_width,
-            callback = function(val)
-                plugin:setPenWidth(val)
-                size_val:setText(tostring(val) .. " px")
-                UIManager:setDirty(panel_ref, function() return "ui", panel_ref.dimen end)
+            show_parent = panel_ref,
+            fill_color = Blitbuffer.COLOR_BLACK,
+            knob_color = Blitbuffer.COLOR_BLACK,
+            knob_bg_color = Blitbuffer.COLOR_WHITE,
+            value_label = size_val,
+            value_box = val_box,
+            value_format = function(v) return tostring(v) .. " px" end,
+            is_drag_blocked = function() return panel_ref._drag_ctx ~= nil end,
+            callback = function(val, is_dragging)
+                plugin:setPenWidth(val, is_dragging)
             end,
         }
+        panel_ref._slider_widget = slider
         local step_d = is_eraser and 4 or 1
         table.insert(right_inner, HorizontalGroup:new{
             align = "center",
@@ -822,6 +847,7 @@ function PopupPanel:buildModernFrame()
                 title_size = fs(19),
                 checked = plugin.pen_straight_line,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.pen_straight_line = v
                     plugin:saveSettings()
@@ -835,6 +861,7 @@ function PopupPanel:buildModernFrame()
                 title_size = fs(19),
                 checked = plugin.highlighter_straight_line,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.highlighter_straight_line = v
                     plugin:saveSettings()
@@ -846,6 +873,7 @@ function PopupPanel:buildModernFrame()
                 title_size = fs(19),
                 checked = plugin.clean_highlighter_wash,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.clean_highlighter_wash = v
                     plugin:saveSettings()
@@ -860,6 +888,7 @@ function PopupPanel:buildModernFrame()
                 title_size = fs(19),
                 checked = plugin.eraser_ring_enabled,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.eraser_ring_enabled = v
                     plugin:saveSettings()
@@ -1314,7 +1343,7 @@ function PopupPanel:buildClassicFrame()
             table.insert(inner, dd_btn)
         end
 
-        -- 3. Width Slider
+        -- 3. Width Slider (NeoSlider fluency engine: 20ms fast dirty strip + zero-overlap value box)
         table.insert(inner, VerticalSpan:new{ width = s(14) })
         local min_w = is_eraser and 8 or 1
         local max_w = is_eraser and 60 or 15
@@ -1326,11 +1355,28 @@ function PopupPanel:buildClassicFrame()
             text = tostring(cur_width) .. " px",
             face = sec_face, bold = true, fgcolor = CHARCOAL,
         }
+        local sample_val = TextWidget:new{
+            text = tostring(max_w) .. " px",
+            face = sec_face, bold = true,
+        }
+        local val_box_w = sample_val:getSize().w + s(4)
+        local val_box_h = math.max(size_lbl:getSize().h, size_val:getSize().h)
+        sample_val:free()
+        local val_box = RightContainer:new{
+            dimen = Geom:new{ w = val_box_w, h = val_box_h },
+            size_val,
+        }
+        local orig_val_paint = val_box.paintTo
+        val_box.paintTo = function(self, bb, x, y)
+            self._paint_x = x
+            self._paint_y = y
+            return orig_val_paint(self, bb, x, y)
+        end
         table.insert(inner, HorizontalGroup:new{
             align = "center",
             size_lbl,
-            HorizontalSpan:new{ width = math.max(0, inner_w - size_lbl:getSize().w - size_val:getSize().w) },
-            size_val,
+            HorizontalSpan:new{ width = math.max(0, inner_w - size_lbl:getSize().w - val_box_w) },
+            val_box,
         })
         table.insert(inner, VerticalSpan:new{ width = s(8) })
 
@@ -1340,12 +1386,19 @@ function PopupPanel:buildClassicFrame()
             width = math.max(60, inner_w - step_sz * 2 - s(16)),
             height = s(28),
             min_val = min_w, max_val = max_w, value = cur_width,
-            callback = function(val)
-                plugin:setPenWidth(val)
-                size_val:setText(tostring(val) .. " px")
-                UIManager:setDirty(panel_ref, function() return "ui", panel_ref.dimen end)
+            show_parent = panel_ref,
+            fill_color = Blitbuffer.COLOR_BLACK,
+            knob_color = Blitbuffer.COLOR_BLACK,
+            knob_bg_color = Blitbuffer.COLOR_WHITE,
+            value_label = size_val,
+            value_box = val_box,
+            value_format = function(v) return tostring(v) .. " px" end,
+            is_drag_blocked = function() return panel_ref._drag_ctx ~= nil end,
+            callback = function(val, is_dragging)
+                plugin:setPenWidth(val, is_dragging)
             end,
         }
+        panel_ref._slider_widget = slider
         local step_d = is_eraser and 4 or 1
         table.insert(inner, HorizontalGroup:new{
             align = "center",
@@ -1365,6 +1418,7 @@ function PopupPanel:buildClassicFrame()
                 title_size = fs(19),
                 checked = plugin.pen_straight_line,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.pen_straight_line = v
                     plugin:saveSettings()
@@ -1378,6 +1432,7 @@ function PopupPanel:buildClassicFrame()
                 title_size = fs(19),
                 checked = plugin.highlighter_straight_line,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.highlighter_straight_line = v
                     plugin:saveSettings()
@@ -1389,6 +1444,7 @@ function PopupPanel:buildClassicFrame()
                 title_size = fs(19),
                 checked = plugin.clean_highlighter_wash,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.clean_highlighter_wash = v
                     plugin:saveSettings()
@@ -1403,6 +1459,7 @@ function PopupPanel:buildClassicFrame()
                 title_size = fs(19),
                 checked = plugin.eraser_ring_enabled,
                 accent_color = ACTIVE_ACCENT,
+                show_parent = panel_ref,
                 callback = function(v)
                     plugin.eraser_ring_enabled = v
                     plugin:saveSettings()
@@ -1698,76 +1755,287 @@ function PopupPanel:measureStandardHeight()
     end
 end
 
+function PopupPanel:clampPosition(w, h)
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local max_x = math.max(0, sw - (w or 0))
+    local max_y = math.max(0, sh - (h or 0))
+    self.panel_x = math.max(0, math.min(max_x, math.floor((self.panel_x or 0) + 0.5)))
+    self.panel_y = math.max(0, math.min(max_y, math.floor((self.panel_y or 0) + 0.5)))
+end
+
+function PopupPanel:isPointOnSlider(pt)
+    if not (pt and self._slider_widget and self._slider_widget.dimen) then
+        return false
+    end
+    local sd = self._slider_widget.dimen
+    local pad_y = Screen:scaleBySize(12)
+    return pt.x >= sd.x - pad_y and pt.x <= sd.x + sd.w + pad_y
+       and pt.y >= sd.y - pad_y and pt.y <= sd.y + sd.h + pad_y
+end
+
+local SWIPE_DIR_VECTORS = {
+    north     = {  0, -1 },
+    south     = {  0,  1 },
+    east      = {  1,  0 },
+    west      = { -1,  0 },
+    northeast = {  0.70710678, -0.70710678 },
+    northwest = { -0.70710678, -0.70710678 },
+    southeast = {  0.70710678,  0.70710678 },
+    southwest = { -0.70710678,  0.70710678 },
+}
+
+function PopupPanel:isPointInsidePanel(pt)
+    local box = self.dimen
+    if not (pt and box) then return false end
+    return pt.x >= box.x and pt.x < box.x + box.w
+       and pt.y >= box.y and pt.y < box.y + box.h
+end
+
 function PopupPanel:init()
     local sw, sh = Screen:getWidth(), Screen:getHeight()
     self._open_time = time.now()
+    self._drag_ctx = nil
+    self._touch_start = nil
     self:measureStandardHeight()
     self.frame = self:buildFrame()
-    self.movable = MovableContainer:new{ self.frame }
-    self[1] = self.movable
+    self[1] = self.frame
 
-    local sz = self.movable:getSize()
-    self._base_x = math.floor((sw - sz.w) / 2)
-    self._base_y = math.floor(sh * 0.14)
-
-    local saved_x = G_reader_settings:readSetting("kopencil_toolbar_x")
-    local saved_y = G_reader_settings:readSetting("kopencil_toolbar_y")
-    if saved_x and saved_y and self.movable.setMovedOffset then
-        local px = math.max(0, math.min(sw - sz.w, saved_x))
-        local py = math.max(0, math.min(sh - sz.h, saved_y))
-        self.movable:setMovedOffset({ x = px - self._base_x, y = py - self._base_y })
-    end
+    local dims = self.frame:getSize()
+    local stored_x = G_reader_settings:readSetting("kopencil_toolbar_x")
+    local stored_y = G_reader_settings:readSetting("kopencil_toolbar_y")
+    self.panel_x = stored_x or math.floor((sw - dims.w) * 0.5)
+    self.panel_y = stored_y or math.floor(sh * 0.14)
+    self:clampPosition(dims.w, dims.h)
+    self.dimen = Geom:new{ x = self.panel_x, y = self.panel_y, w = dims.w, h = dims.h }
 
     if Device:isTouchDevice() then
+        local full_screen = function()
+            return Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() }
+        end
         self.ges_events = {
+            RecordTouch = { GestureRange:new{
+                ges = "touch",
+                range = full_screen,
+            }},
+            SwipePanel = { GestureRange:new{
+                ges = "swipe",
+                range = full_screen,
+            }},
+            MultiSwipePanel = { GestureRange:new{
+                ges = "multiswipe",
+                range = full_screen,
+            }},
+            DragPanel = { GestureRange:new{
+                ges = "pan",
+                range = full_screen,
+            }},
+            HoldDragPanel = { GestureRange:new{
+                ges = "hold_pan",
+                range = full_screen,
+            }},
+            DropPanel = { GestureRange:new{
+                ges = "pan_release",
+                range = full_screen,
+            }},
+            HoldDropPanel = { GestureRange:new{
+                ges = "hold_release",
+                range = full_screen,
+            }},
             TapCloseOutside = { GestureRange:new{
                 ges = "tap",
-                range = function() return Geom:new{ x = 0, y = 0, w = Screen:getWidth(), h = Screen:getHeight() } end,
+                range = full_screen,
             }},
         }
     end
 end
 
-function PopupPanel:paintTo(bb, _x, _y)
+function PopupPanel:onRecordTouch(_, ges)
+    if ges and ges.pos and self:isPointInsidePanel(ges.pos) and not self:isPointOnSlider(ges.pos) then
+        self._touch_start = { x = ges.pos.x, y = ges.pos.y, eligible = true }
+    else
+        self._touch_start = { eligible = false }
+    end
+    return false
+end
+
+function PopupPanel:startDragContext(origin_x, origin_y)
+    local ctx = {
+        origin_x = origin_x,
+        origin_y = origin_y,
+        anchor_x = self.panel_x,
+        anchor_y = self.panel_y,
+        target_x = self.panel_x,
+        target_y = self.panel_y,
+        start_rect = self.dimen and self.dimen:copy() or nil,
+    }
+    self._drag_ctx = ctx
+    return ctx
+end
+
+function PopupPanel:commitDragTarget(ctx, final_x, final_y)
+    local dims = self.frame and self.frame:getSize() or self.dimen
+    local old_rect = (ctx and ctx.start_rect) or (self.dimen and self.dimen:copy())
+    self._drag_ctx = nil
+    self._touch_start = nil
+
+    local prev_x, prev_y = self.panel_x, self.panel_y
+    self.panel_x = final_x
+    self.panel_y = final_y
+    self:clampPosition(dims.w, dims.h)
+    if self.panel_x == prev_x and self.panel_y == prev_y then
+        return
+    end
+    self.dimen = Geom:new{ x = self.panel_x, y = self.panel_y, w = dims.w, h = dims.h }
+
+    G_reader_settings:saveSetting("kopencil_toolbar_x", self.panel_x)
+    G_reader_settings:saveSetting("kopencil_toolbar_y", self.panel_y)
+
+    local dirty = old_rect and old_rect:combine(self.dimen) or self.dimen
+    UIManager:setDirty("all", function() return "ui", dirty end)
+end
+
+function PopupPanel:onDragPanel(_, ges)
+    if not ges then return false end
+    if self._slider_widget and self._slider_widget._dragging then return false end
+    local ctx = self._drag_ctx
+    if not ctx then
+        local ts = self._touch_start
+        local start_pt = ges.start_pos or ges.pos
+        local allowed = (ts and ts.eligible)
+            or (not ts and start_pt and self:isPointInsidePanel(start_pt) and not self:isPointOnSlider(start_pt))
+        if not allowed then return false end
+        local ox = (ts and ts.x) or (ges.start_pos and ges.start_pos.x) or (ges.pos and ges.pos.x) or self.panel_x
+        local oy = (ts and ts.y) or (ges.start_pos and ges.start_pos.y) or (ges.pos and ges.pos.y) or self.panel_y
+        ctx = self:startDragContext(ox, oy)
+    end
+
     local sw, sh = Screen:getWidth(), Screen:getHeight()
-    local sz = self.movable:getSize()
-    local px = self._base_x or math.floor((sw - sz.w) / 2)
-    local py = self._base_y or math.floor(sh * 0.14)
-    local o = self.movable.getMovedOffset and self.movable:getMovedOffset()
-    if o and (o.x ~= 0 or o.y ~= 0) then
-        local ox = math.max(-px, math.min(o.x, sw - sz.w - px))
-        local oy = math.max(-py, math.min(o.y, sh - sz.h - py))
-        if ox ~= o.x or oy ~= o.y then
-            self.movable:setMovedOffset({ x = ox, y = oy })
+    local dims = self.frame and self.frame:getSize() or self.dimen
+    local cand_x, cand_y = ctx.target_x, ctx.target_y
+    -- KOReader "pan" carries cumulative offset in ges.relative; "hold_pan" updates ges.pos
+    if ges.ges == "pan" and ges.relative then
+        cand_x = ctx.anchor_x + (ges.relative.x or 0)
+        cand_y = ctx.anchor_y + (ges.relative.y or 0)
+    elseif ges.pos then
+        cand_x = ctx.anchor_x + (ges.pos.x - ctx.origin_x)
+        cand_y = ctx.anchor_y + (ges.pos.y - ctx.origin_y)
+    elseif ges.relative then
+        cand_x = ctx.anchor_x + (ges.relative.x or 0)
+        cand_y = ctx.anchor_y + (ges.relative.y or 0)
+    end
+    ctx.target_x = math.max(0, math.min(math.max(0, sw - dims.w), math.floor(cand_x + 0.5)))
+    ctx.target_y = math.max(0, math.min(math.max(0, sh - dims.h), math.floor(cand_y + 0.5)))
+    return true
+end
+PopupPanel.onHoldDragPanel = PopupPanel.onDragPanel
+
+function PopupPanel:onSwipePanel(_, ges)
+    if not ges then return false end
+    if self._slider_widget and self._slider_widget._dragging then return false end
+    local ctx = self._drag_ctx
+    if ctx then
+        local fx, fy = ctx.target_x, ctx.target_y
+        if ges.end_pos and ges.pos then
+            fx = ctx.anchor_x + (ges.end_pos.x - ges.pos.x)
+            fy = ctx.anchor_y + (ges.end_pos.y - ges.pos.y)
+        end
+        self:commitDragTarget(ctx, fx, fy)
+        return true
+    end
+    local ts = self._touch_start
+    local allowed = (ges.pos and self:isPointInsidePanel(ges.pos) and not self:isPointOnSlider(ges.pos))
+        or (ts and ts.eligible)
+    if not allowed then return false end
+
+    if ges.end_pos and ges.pos then
+        local dx = ges.end_pos.x - ges.pos.x
+        local dy = ges.end_pos.y - ges.pos.y
+        if math.abs(dx) < 5 and math.abs(dy) < 5 then
+            self._touch_start = nil
+            return false
+        end
+        self:commitDragTarget(nil, self.panel_x + dx, self.panel_y + dy)
+        return true
+    end
+
+    local vec = SWIPE_DIR_VECTORS[ges.direction or ""]
+    local dist = ges.distance or 0
+    if not vec or dist < 5 then
+        self._touch_start = nil
+        return false
+    end
+    local dx = math.floor(vec[1] * dist + 0.5)
+    local dy = math.floor(vec[2] * dist + 0.5)
+    self:commitDragTarget(nil, self.panel_x + dx, self.panel_y + dy)
+    return true
+end
+PopupPanel.onMultiSwipePanel = PopupPanel.onSwipePanel
+
+function PopupPanel:onDropPanel(_, ges)
+    local ctx = self._drag_ctx
+    if not ctx then
+        self._touch_start = nil
+        return false
+    end
+    local fx, fy = ctx.target_x, ctx.target_y
+    if ges and ges.ges == "hold_release" and ges.pos then
+        fx = ctx.anchor_x + (ges.pos.x - ctx.origin_x)
+        fy = ctx.anchor_y + (ges.pos.y - ctx.origin_y)
+        if math.abs(fx - ctx.anchor_x) < 8 and math.abs(fy - ctx.anchor_y) < 8 then
+            self._drag_ctx = nil
+            self._touch_start = nil
+            return false
         end
     end
-    self.movable:paintTo(bb, px, py)
-    self.dimen = self.movable.dimen
+    self:commitDragTarget(ctx, fx, fy)
+    return true
+end
+PopupPanel.onHoldDropPanel = PopupPanel.onDropPanel
+
+function PopupPanel:paintTo(bb, _x, _y)
+    local body = self.frame
+    if not body then return end
+    local dims = body:getSize()
+    self:clampPosition(dims.w, dims.h)
+    body:paintTo(bb, self.panel_x, self.panel_y)
+    self.dimen = Geom:new{ x = self.panel_x, y = self.panel_y, w = dims.w, h = dims.h }
 end
 
 function PopupPanel:rebuildInPlace()
-    if not self.movable then return end
-    local old = self.movable.dimen and self.movable.dimen:copy()
-    local moved = self.movable.getMovedOffset and self.movable:getMovedOffset()
-    if self.movable.free then self.movable:free() end
-    self.frame = self:buildFrame()
-    self.movable = MovableContainer:new{ self.frame }
-    if moved and self.movable.setMovedOffset then
-        self.movable:setMovedOffset(moved)
+    local current = self.frame
+    if not current then return end
+    local prev_rect = self.dimen and self.dimen:copy() or nil
+    if self._slider_widget and self._slider_widget.dispose then
+        self._slider_widget:dispose()
     end
-    self[1] = self.movable
-    UIManager:widgetRepaint(self, 0, 0)
-    local new = self.movable.dimen
-    if old and new and old.x == new.x and old.y == new.y and old.w == new.w and old.h == new.h then
-        UIManager:setDirty(self, function() return "ui", new end)
+    self._slider_widget = nil
+    if current.free then current:free() end
+    self.frame = self:buildFrame()
+    self[1] = self.frame
+    local dims = self.frame:getSize()
+    self:clampPosition(dims.w, dims.h)
+    local next_rect = Geom:new{ x = self.panel_x, y = self.panel_y, w = dims.w, h = dims.h }
+    self.dimen = next_rect
+    if prev_rect and prev_rect.x == next_rect.x and prev_rect.y == next_rect.y
+            and prev_rect.w == next_rect.w and prev_rect.h == next_rect.h then
+        UIManager:setDirty(self, function() return "ui", next_rect end)
     else
-        local region = (old and new) and old:combine(new) or new
-        UIManager:setDirty("all", function() return "ui", region end)
+        local dirty = prev_rect and prev_rect:combine(next_rect) or next_rect
+        UIManager:setDirty("all", function() return "ui", dirty end)
     end
 end
 
 function PopupPanel:onShow()
-    UIManager:setDirty(self, function() return "flashui", self.movable and self.movable.dimen or self.dimen end)
+    SliderWidget.installRawTouch(
+        self,
+        function(p)
+            return p._slider_widget and { p._slider_widget } or {}
+        end,
+        function(p)
+            return p._drag_ctx == nil
+        end
+    )
+    UIManager:setDirty(self, function() return "flashui", self.dimen end)
     return true
 end
 
@@ -1775,10 +2043,10 @@ function PopupPanel:onTapCloseOutside(_, ges)
     if self._open_time and time.to_ms(time.now() - self._open_time) < 350 then
         return true
     end
-    local d = (self.movable and self.movable.dimen) or self.dimen
-    if ges and ges.pos and d then
-        local x, y = ges.pos.x, ges.pos.y
-        if x >= d.x and x < d.x + d.w and y >= d.y and y < d.y + d.h then
+    local box = self.dimen
+    if ges and ges.pos and box then
+        local tx, ty = ges.pos.x, ges.pos.y
+        if tx >= box.x and tx < box.x + box.w and ty >= box.y and ty < box.y + box.h then
             return false
         end
     end
@@ -1788,19 +2056,29 @@ function PopupPanel:onTapCloseOutside(_, ges)
 end
 
 function PopupPanel:onCloseWidget()
-    local region = (self.movable and self.movable.dimen) or self.dimen
-    if region then
-        G_reader_settings:saveSetting("kopencil_toolbar_x", region.x)
-        G_reader_settings:saveSetting("kopencil_toolbar_y", region.y)
+    SliderWidget.uninstallRawTouch(self)
+    if self._slider_widget and self._slider_widget.dispose then
+        self._slider_widget:dispose()
     end
+    self._slider_widget = nil
+    local box = self.dimen
+    if self.panel_x and self.panel_y then
+        G_reader_settings:saveSetting("kopencil_toolbar_x", self.panel_x)
+        G_reader_settings:saveSetting("kopencil_toolbar_y", self.panel_y)
+    elseif box then
+        G_reader_settings:saveSetting("kopencil_toolbar_x", box.x)
+        G_reader_settings:saveSetting("kopencil_toolbar_y", box.y)
+    end
+    self._drag_ctx = nil
+    self._touch_start = nil
     if self.pencil and self.pencil._toolbar_widget == self then
         self.pencil._toolbar_widget = nil
     end
-    UIManager:setDirty("all", function() return "ui", region end)
-    if self.movable and self.movable.free then self.movable:free() end
+    UIManager:setDirty("all", function() return "ui", box end)
+    if self.frame and self.frame.free then self.frame:free() end
     if self.pencil and self.pencil.refreshQuickTrigger then
-        local p = self.pencil
-        UIManager:nextTick(function() p:refreshQuickTrigger() end)
+        local owner = self.pencil
+        UIManager:nextTick(function() owner:refreshQuickTrigger() end)
     end
     if self.close_callback then self.close_callback() end
 end
