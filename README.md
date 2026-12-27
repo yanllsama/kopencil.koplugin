@@ -3,6 +3,20 @@
   <h1>KOPencil</h1>
   <p><em>Ink that follows your EPUB text — fast, minimal stylus annotation &amp; drawing for KOReader.</em></p>
   <p>
+    <a href="https://github.com/yanllsama/kopencil.koplugin/releases/latest">
+      <img src="https://img.shields.io/github/v/release/yanllsama/kopencil.koplugin?style=flat-square&label=Release&labelColor=18191B&color=BE123C" alt="Release">
+    </a>
+    <a href="https://github.com/yanllsama/kopencil.koplugin/releases">
+      <img src="https://img.shields.io/github/downloads/yanllsama/kopencil.koplugin/total?style=flat-square&label=Downloads&labelColor=18191B&color=BE123C" alt="Downloads">
+    </a>
+    <a href="https://github.com/yanllsama/kopencil.koplugin/releases/latest">
+      <img src="https://img.shields.io/github/release-date/yanllsama/kopencil.koplugin?style=flat-square&label=Updated&labelColor=18191B&color=BE123C" alt="Updated">
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-BE123C?style=flat-square&labelColor=18191B" alt="MIT License">
+    </a>
+  </p>
+  <p>
     <a href="https://github.com/yanllsama/kopencil.koplugin/releases/latest"><strong>Download Latest</strong></a>
     &nbsp;&middot;&nbsp;
     <a href="#install">Install</a>
