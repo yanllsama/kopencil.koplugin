@@ -186,6 +186,14 @@ If your stylus is not detected, behaves unexpectedly, or your EPUB notes drift w
 - **Zero data loss:** Drawings and settings from older versions are automatically preserved across updates.
 - **Menu options:** **Tools → KOPencil** provides `Enabled`, `Hide drawings temporarily`, `Annotated Pages`, `Clear drawings on this page`, `Clear all drawings in book`, `Export`, `Clear preview cache`, `Open Toolbar`, `Advanced Settings`, `EPUB tracking report`, `Stylus signal report`, and `Updates & About`.
 
+## Acknowledgements
+
+Special thanks to:
+
+- [**mysticknits**](https://github.com/mysticknits), creator of [**pencil.koplugin**](https://github.com/mysticknits/pencil.koplugin), which served as the foundation and starting reference for the first version of KOPencil.
+- [**EmirErtorer**](https://github.com/EmirErtorer), creator of [**ink-away.koplugin**](https://github.com/EmirErtorer/ink-away.koplugin), for the inspiration behind the UI approach, clean highlighter wash, and minimal-flash e-ink experience.
+- The **KOReader** community for testing, feedback, and continuous inspiration.
+
 ## Contributing
 
 KOPencil is under active development, and because I primarily test on a **Kobo Libra Colour + Kobo Stylus 2**, feedback from other devices and styluses is especially valuable. Bug reports, feature suggestions, translations, and pull requests are always welcome via [GitHub Issues](https://github.com/yanllsama/kopencil.koplugin/issues) and Pull Requests.
