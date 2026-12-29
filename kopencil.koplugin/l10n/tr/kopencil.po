@@ -466,3 +466,207 @@ msgstr "Kalem sinyal raporu"
 
 msgid "Log touch & stylus signals to kopencil_input_report.txt."
 msgstr "Dokunma ve kalem sinyallerini kopencil_input_report.txt dosyasına kaydeder."
+
+msgid "Clear all drawings in book"
+msgstr "Kitaptaki tüm çizimleri temizle"
+
+msgid "Clear drawings on this page"
+msgstr "Bu sayfadaki çizimleri temizle"
+
+msgid "Clear preview cache"
+msgstr "Önizleme önbelleğini temizle"
+
+msgid "Enter page range (1-%d).\nExample: %d-%d"
+msgstr "Sayfa aralığını girin (1-%d).\nÖrnek: %d-%d"
+
+msgid "Enter screen page range (1-%d).\nExample: %d-%d\nNote: In EPUB, screen pages depend on your current font size."
+msgstr "Ekran sayfası aralığını girin (1-%d).\nÖrnek: %d-%d\nNot: EPUB'da ekran sayfaları mevcut yazı boyutuna bağlıdır."
+
+msgid "Export failed: %s"
+msgstr "Dışa aktarma başarısız: %s"
+
+msgid "Exported %d pages to PDF:\n%s"
+msgstr "%d sayfa PDF olarak dışa aktarıldı:\n%s"
+
+msgid "Exporting %d pages to PDF..."
+msgstr "%d sayfa PDF olarak dışa aktarılıyor..."
+
+msgid "Exporting all %d pages to PDF...\nPlease wait."
+msgstr "Tüm %d sayfa PDF olarak dışa aktarılıyor...\nLütfen bekleyin."
+
+msgid "KOPencil: Advanced settings"
+msgstr "KOPencil: Gelişmiş ayarlar"
+
+msgid "KOPencil: Open toolbar"
+msgstr "KOPencil: Araç çubuğunu aç"
+
+msgid "KOPencil: Toggle drawing"
+msgstr "KOPencil: Çizimi aç/kapat"
+
+msgid "PDF exported:\n%s"
+msgstr "PDF dışa aktarıldı:\n%s"
+
+msgid "Preview cache cleared."
+msgstr "Önizleme önbelleği temizlendi."
+
+msgid "Smart EPUB stylus annotation where ink and drawings follow text as font size changes, plus PDF tracking, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export. Developed by yanllsama."
+msgstr "Yazı boyutu değiştikçe çizimlerin metni takip ettiği akıllı EPUB kalem not alma eklentisi; PDF takibi, 6 kalem motoru, özel kalemlik, renk tayfı ve PDF/PNG dışa aktarma. Geliştirici: yanllsama."
+
+msgid "This page has notes drawn in a different layout or rotation."
+msgstr "Bu sayfada farklı bir düzen veya döndürmede çizilmiş notlar var."
+
+msgid "Updates & About"
+msgstr "Güncelleme ve Hakkında"
+
+msgid "Add color label"
+msgstr "Renk etiketi ekle"
+
+msgid "Annotated Pages"
+msgstr "Notlu Sayfalar"
+
+msgid "Clear"
+msgstr "Temizle"
+
+msgid "Color Label"
+msgstr "Renk Etiketi"
+
+msgid "Color Labels"
+msgstr "Renk Etiketleri"
+
+msgid "Delete Selected"
+msgstr "Seçilileri Sil"
+
+msgid "Deselect"
+msgstr "Seçimi Kaldır"
+
+msgid "Draw a loop around strokes to select, drag to move, recolor or delete."
+msgstr "Çizimleri seçmek için etrafını çevirin; sürükleyerek taşıyın, rengini değiştirin veya silin."
+
+msgid "ERASER MODE"
+msgstr "SİLGİ MODU"
+
+msgid "Export annotated pages only (PDF)"
+msgstr "Yalnızca notlu sayfaları dışa aktar (PDF)"
+
+msgid "Hide drawings temporarily"
+msgstr "Çizimleri geçici olarak gizle"
+
+msgid "Highlighter"
+msgstr "Fosforlu"
+
+msgid "KOPencil: Hide/Show drawings"
+msgstr "KOPencil: Çizimleri gizle/göster"
+
+msgid "KOPencil: Next annotated page"
+msgstr "KOPencil: Sonraki notlu sayfa"
+
+msgid "KOPencil: Previous annotated page"
+msgstr "KOPencil: Önceki notlu sayfa"
+
+msgid "Label"
+msgstr "Etiket"
+
+msgid "Lasso"
+msgstr "Kement"
+
+msgid "Modulate pen stroke thickness using hardware pen pressure."
+msgstr "Kalem bastırma gücüne göre çizgi kalınlığını doğal olarak ayarlar."
+
+msgid "Move (Drag)"
+msgstr "Taşı (Sürükle)"
+
+msgid "No annotated pages in this book."
+msgstr "Bu kitapta henüz çizimli sayfa yok."
+
+msgid "Nothing to redo."
+msgstr "Yinelenecek işlem yok."
+
+msgid "Page"
+msgstr "Sayfa"
+
+msgid "Partial"
+msgstr "Parça"
+
+msgid "Pause at stroke end to snap lines, arrows, brackets, boxes & circles."
+msgstr "Çizgi sonunda duraklayarak düz çizgi, ok, parantez, kutu ve daireye dönüştürün."
+
+msgid "Quickly zigzag over ink to erase without switching tools."
+msgstr "Araç değiştirmeden çizimlerin üstünü hızlıca karalayarak silin."
+
+msgid "STAMPS"
+msgstr "DAMGALAR"
+
+msgid "Save"
+msgstr "Kaydet"
+
+msgid "Scribble to erase"
+msgstr "Karala-Sil"
+
+msgid "Selected %d stroke(s) — drag inside box to move"
+msgstr "%d çizim seçildi — taşımak için kutu içinden sürükleyin"
+
+msgid "Stamps"
+msgstr "Damgalar"
+
+msgid "Stylus pressure sensitivity"
+msgstr "Kalem basınç duyarlılığı"
+
+msgid "Tap anywhere on the page with your stylus to place a stamp."
+msgstr "Damga koymak için kalemle sayfanın herhangi bir yerine dokunun."
+
+msgid "Whole"
+msgstr "Tüm"
+
+msgid "e.g. Important, Quote, Research"
+msgstr "ör. Önemli, Alıntı, Araştır"
+
+msgid "strokes"
+msgstr "çizim"
+
+msgid "Auto reading stamps"
+msgstr "Otomatik okuma damgaları"
+
+msgid "Pause after drawing checkmark, star or question mark to snap cleanly."
+msgstr "Tik, yıldız veya soru işareti çizip ucunda kısa duraklayınca düzgün damgaya dönüşür."
+
+msgid "Freehand eraser"
+msgstr "Serbest silgi"
+
+msgid "Area eraser"
+msgstr "Alan Silgisi"
+
+msgid "Drag a rectangle over drawings or objects to select, move, recolor or delete."
+msgstr "Çizim veya nesnelerin üzerinde dikdörtgen sürükleyerek seçin, taşıyın, rengini değiştirin veya silin."
+
+msgid "Freehand"
+msgstr "Serbest"
+
+msgid "Rectangle"
+msgstr "Dikdörtgen"
+
+msgid "SELECTION MODE"
+msgstr "SEÇİM MODU"
+
+msgid "Stroke eraser"
+msgstr "Çizgi Silgi"
+
+msgid "No drawings on this page."
+msgstr "Bu sayfada çizim yok."
+
+msgid "Clear all drawings on this page?"
+msgstr "Bu sayfadaki tüm çizimler silinsin mi?"
+
+msgid "No drawings in this book."
+msgstr "Bu kitapta çizim yok."
+
+msgid "DELETE"
+msgstr "SİL"
+
+msgid "This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"
+msgstr "Bu kitaptaki tüm çizimler kalıcı olarak silinecek.\nOnaylamak için \"%s\" yazın:"
+
+msgid "All drawings in this book have been deleted."
+msgstr "Bu kitaptaki tüm çizimler silindi."
+
+msgid "Please type \"%s\" to confirm."
+msgstr "Onaylamak için lütfen \"%s\" yazın."

@@ -18,17 +18,18 @@ Geo.ORIENT_INVERTED      = 2
 Geo.ORIENT_LANDSCAPE_CCW = 3
 
 --- Map raw hardware digitizer (rx, ry) into logical display coordinates for the active rotation.
+-- Matches KOReader GestureDetector:translateCoordinates for modes 0..3.
 function Geo.mapDigitizerToScreen(rx, ry, orient, screen_w, screen_h)
     local x = rx or 0
     local y = ry or 0
     local w = screen_w or 0
     local h = screen_h or 0
     if orient == 1 then
-        return y, max(0, h - 1 - x)
+        return max(0, w - 1 - y), x
     elseif orient == 2 then
         return max(0, w - 1 - x), max(0, h - 1 - y)
     elseif orient == 3 then
-        return max(0, w - 1 - y), x
+        return y, max(0, h - 1 - x)
     end
     return x, y
 end

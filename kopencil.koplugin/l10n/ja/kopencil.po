@@ -466,3 +466,207 @@ msgstr "スタイラス信号レポート"
 
 msgid "Log touch & stylus signals to kopencil_input_report.txt."
 msgstr "タッチとスタイラスの信号を kopencil_input_report.txt に記録します。"
+
+msgid "Clear all drawings in book"
+msgstr "本の中のすべての描画を消去"
+
+msgid "Clear drawings on this page"
+msgstr "このページの描画を消去"
+
+msgid "Clear preview cache"
+msgstr "プレビューキャッシュを消去"
+
+msgid "Enter page range (1-%d).\nExample: %d-%d"
+msgstr "ページ範囲を入力してください (1-%d)。\n例: %d-%d"
+
+msgid "Enter screen page range (1-%d).\nExample: %d-%d\nNote: In EPUB, screen pages depend on your current font size."
+msgstr "画面ページ範囲を入力してください (1-%d)。\n例: %d-%d\n注意: EPUBでは現在の文字サイズによりページ数が変わります。"
+
+msgid "Export failed: %s"
+msgstr "エクスポートに失敗しました: %s"
+
+msgid "Exported %d pages to PDF:\n%s"
+msgstr "%dページをPDFにエクスポートしました:\n%s"
+
+msgid "Exporting %d pages to PDF..."
+msgstr "%dページをPDFにエクスポート中..."
+
+msgid "Exporting all %d pages to PDF...\nPlease wait."
+msgstr "全%dページをPDFにエクスポート中...\nお待ちください。"
+
+msgid "KOPencil: Advanced settings"
+msgstr "KOPencil: 詳細設定"
+
+msgid "KOPencil: Open toolbar"
+msgstr "KOPencil: ツールバーを開く"
+
+msgid "KOPencil: Toggle drawing"
+msgstr "KOPencil: 描画の切り替え"
+
+msgid "PDF exported:\n%s"
+msgstr "PDFをエクスポートしました:\n%s"
+
+msgid "Preview cache cleared."
+msgstr "プレビューキャッシュを消去しました。"
+
+msgid "Smart EPUB stylus annotation where ink and drawings follow text as font size changes, plus PDF tracking, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export. Developed by yanllsama."
+msgstr "文字サイズ変更に追従するスマートEPUBスタイラス注釈、PDF追従、6種のペンエンジン、カスタムペンケース、カラースペクトル、PDF/PNG出力。開発: yanllsama。"
+
+msgid "This page has notes drawn in a different layout or rotation."
+msgstr "このページには別のレイアウトまたは回転で描かれたメモがあります。"
+
+msgid "Updates & About"
+msgstr "更新と情報"
+
+msgid "Add color label"
+msgstr "カラーラベルを追加"
+
+msgid "Annotated Pages"
+msgstr "注釈付きページ"
+
+msgid "Clear"
+msgstr "クリア"
+
+msgid "Color Label"
+msgstr "カラーラベル"
+
+msgid "Color Labels"
+msgstr "カラーラベル"
+
+msgid "Delete Selected"
+msgstr "選択項目を削除"
+
+msgid "Deselect"
+msgstr "選択解除"
+
+msgid "Draw a loop around strokes to select, drag to move, recolor or delete."
+msgstr "線を囲んで選択し、ドラッグで移動、色変更、削除ができます。"
+
+msgid "ERASER MODE"
+msgstr "消しゴムモード"
+
+msgid "Export annotated pages only (PDF)"
+msgstr "注釈付きページのみエクスポート (PDF)"
+
+msgid "Hide drawings temporarily"
+msgstr "描画を一時的に隠す"
+
+msgid "Highlighter"
+msgstr "蛍光ペン"
+
+msgid "KOPencil: Hide/Show drawings"
+msgstr "KOPencil: 描画の表示/非表示"
+
+msgid "KOPencil: Next annotated page"
+msgstr "KOPencil: 次の注釈付きページ"
+
+msgid "KOPencil: Previous annotated page"
+msgstr "KOPencil: 前の注釈付きページ"
+
+msgid "Label"
+msgstr "ラベル"
+
+msgid "Lasso"
+msgstr "投げ縄"
+
+msgid "Modulate pen stroke thickness using hardware pen pressure."
+msgstr "筆圧に応じてペンの太さを自然に変化させます。"
+
+msgid "Move (Drag)"
+msgstr "移動（ドラッグ）"
+
+msgid "No annotated pages in this book."
+msgstr "この本には注釈付きページがありません。"
+
+msgid "Nothing to redo."
+msgstr "やり直す操作がありません。"
+
+msgid "Page"
+msgstr "ページ"
+
+msgid "Partial"
+msgstr "部分"
+
+msgid "Pause at stroke end to snap lines, arrows, brackets, boxes & circles."
+msgstr "描き終わりに止めると直線・矢印・括弧・四角・円に自動整形します。"
+
+msgid "Quickly zigzag over ink to erase without switching tools."
+msgstr "ツールを切り替えずに素早く塗りつぶして消去します。"
+
+msgid "STAMPS"
+msgstr "スタンプ"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Scribble to erase"
+msgstr "塗りつぶし消去"
+
+msgid "Selected %d stroke(s) — drag inside box to move"
+msgstr "%d本の線を選択中 — 枠内をドラッグして移動"
+
+msgid "Stamps"
+msgstr "スタンプ"
+
+msgid "Stylus pressure sensitivity"
+msgstr "筆圧感知"
+
+msgid "Tap anywhere on the page with your stylus to place a stamp."
+msgstr "ページの好きな場所をペンでタップしてスタンプを配置します。"
+
+msgid "Whole"
+msgstr "全体"
+
+msgid "e.g. Important, Quote, Research"
+msgstr "例: 重要、引用、調査"
+
+msgid "strokes"
+msgstr "本"
+
+msgid "Auto reading stamps"
+msgstr "自動読書スタンプ"
+
+msgid "Pause after drawing checkmark, star or question mark to snap cleanly."
+msgstr "チェック・星・疑問符を描いて少し止めると自動で綺麗に整形します。"
+
+msgid "Freehand eraser"
+msgstr "フリーハンド消しゴム"
+
+msgid "Area eraser"
+msgstr "範囲消しゴム"
+
+msgid "Drag a rectangle over drawings or objects to select, move, recolor or delete."
+msgstr "描画やオブジェクトを四角形で囲んで選択・移動・色変更・削除できます。"
+
+msgid "Freehand"
+msgstr "フリーハンド"
+
+msgid "Rectangle"
+msgstr "矩形"
+
+msgid "SELECTION MODE"
+msgstr "選択モード"
+
+msgid "Stroke eraser"
+msgstr "ストローク消しゴム"
+
+msgid "No drawings on this page."
+msgstr "このページに描画はありません。"
+
+msgid "Clear all drawings on this page?"
+msgstr "このページの描画をすべて削除しますか？"
+
+msgid "No drawings in this book."
+msgstr "この本に描画はありません。"
+
+msgid "DELETE"
+msgstr "削除"
+
+msgid "This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"
+msgstr "この本の描画はすべて完全に削除されます。\n確認のため「%s」と入力してください："
+
+msgid "All drawings in this book have been deleted."
+msgstr "この本の描画をすべて削除しました。"
+
+msgid "Please type \"%s\" to confirm."
+msgstr "確認のため「%s」と入力してください。"

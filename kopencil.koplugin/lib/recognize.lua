@@ -14,7 +14,8 @@ LuaJIT / Lua 5.1 compatible.
 --]]--
 
 local sqrt, abs, min, max, floor = math.sqrt, math.abs, math.min, math.max, math.floor
-local cos, sin, pi = math.cos, math.sin, math.pi
+local cos, sin, atan2, pi = math.cos, math.sin, math.atan2, math.pi
+local Features = require("lib/features")
 
 local Recognize = {}
 
@@ -236,6 +237,85 @@ function Recognize.detect(pts)
         end
     end
 
+    -- 1B. Arrow (->) and Margin Bracket (} / {) when enabled
+    if Features.isEnabled("arrow_bracket_shapes") then
+        -- 1B-a. Arrow: straight shaft followed by a sharp return barb near the tip
+        local far_idx, far_d = 1, 0
+        for i = 2, n do
+            local d = segmentLength(start_p.x, start_p.y, pts[i].x, pts[i].y)
+            if d > far_d then far_d = d; far_idx = i end
+        end
+        if far_d >= 36 and far_idx >= 4 and far_idx <= n - 2 then
+            local tip = pts[far_idx]
+            local shaft_dev = 0
+            for i = 2, far_idx - 1 do
+                local d_sq = pointToSegmentSq(pts[i].x, pts[i].y, start_p.x, start_p.y, tip.x, tip.y)
+                if d_sq > shaft_dev then shaft_dev = d_sq end
+            end
+            local tail_len = segmentLength(tip.x, tip.y, end_p.x, end_p.y)
+            if sqrt(shaft_dev) <= max(12, far_d * 0.12)
+                    and tail_len >= max(12, far_d * 0.12)
+                    and tail_len <= far_d * 0.48
+                    and segmentLength(start_p.x, start_p.y, end_p.x, end_p.y) < far_d * 0.92 then
+                local ax, ay, tx, ty = levelEndpoints(start_p.x, start_p.y, tip.x, tip.y)
+                local ang = atan2(ty - ay, tx - ax)
+                local head_len = max(14, min(32, floor(segmentLength(ax, ay, tx, ty) * 0.22)))
+                local spread = 0.48 -- ~27.5 deg
+                local w1x = floor(tx - head_len * cos(ang - spread) + 0.5)
+                local w1y = floor(ty - head_len * sin(ang - spread) + 0.5)
+                local w2x = floor(tx - head_len * cos(ang + spread) + 0.5)
+                local w2y = floor(ty - head_len * sin(ang + spread) + 0.5)
+                local out = sampleSegment(ax, ay, tx, ty)
+                local b1 = sampleSegment(tx, ty, w1x, w1y)
+                local b2 = sampleSegment(w1x, w1y, tx, ty)
+                local b3 = sampleSegment(tx, ty, w2x, w2y)
+                for _, seg in ipairs({ b1, b2, b3 }) do
+                    for j = 2, #seg do out[#out + 1] = seg[j] end
+                end
+                return out, "arrow"
+            end
+        end
+
+        -- 1B-b. Vertical Margin Bracket (} or {): tall open stroke whose middle bulges outward
+        if bh >= 48 and bw >= 12 and bw <= bh * 0.45 and abs(start_p.y - end_p.y) >= bh * 0.72
+                and abs(start_p.x - end_p.x) <= max(18, bw * 0.55) then
+            local top_y = min(start_p.y, end_p.y)
+            local bot_y = max(start_p.y, end_p.y)
+            local base_x = floor((start_p.x + end_p.x) * 0.5 + 0.5)
+            local mid_y = floor((top_y + bot_y) * 0.5 + 0.5)
+            local bulge_dx = 0
+            for i = 2, n - 1 do
+                local dy_mid = abs(pts[i].y - mid_y)
+                if dy_mid <= bh * 0.28 then
+                    local dx = pts[i].x - base_x
+                    if abs(dx) > abs(bulge_dx) then bulge_dx = dx end
+                end
+            end
+            if abs(bulge_dx) >= max(10, bw * 0.45) then
+                local dir = (bulge_dx > 0) and 1 or -1
+                local arm = max(10, min(22, floor(abs(bulge_dx) * 0.85)))
+                local spine_x = base_x + dir * floor(arm * 0.55)
+                local tip_x = base_x + dir * arm
+                local notch = max(6, floor(bh * 0.08))
+                local verts = {
+                    { x = base_x,  y = floor(top_y + 0.5) },
+                    { x = spine_x, y = floor(top_y + notch + 0.5) },
+                    { x = spine_x, y = mid_y - notch },
+                    { x = tip_x,   y = mid_y },
+                    { x = spine_x, y = mid_y + notch },
+                    { x = spine_x, y = floor(bot_y - notch + 0.5) },
+                    { x = base_x,  y = floor(bot_y + 0.5) },
+                }
+                local out = {}
+                for i = 1, #verts - 1 do
+                    local seg = sampleSegment(verts[i].x, verts[i].y, verts[i + 1].x, verts[i + 1].y)
+                    for j = (i == 1 and 1 or 2), #seg do out[#out + 1] = seg[j] end
+                end
+                return out, "bracket"
+            end
+        end
+    end
+
     -- 2. Closed Geometric Primitives (Circle/Ellipse, Rectangle/Square, Triangle)
     local close_tol = max(36, diag * 0.36)
     if chord > close_tol or bw < 22 or bh < 22 or arc_len < (bw + bh) * 1.16 then
@@ -301,6 +381,53 @@ function Recognize.detect(pts)
     end
 
     return nil
+end
+
+--- Detect rapid back-and-forth scribble-to-erase gestures while ignoring cursive handwriting.
+-- Requires >= 3 sharp reversals (>110 deg), dense overlapping path (>= 2.35x diagonal),
+-- and at least 2 genuine right-to-left reversals (not left-to-right cursive writing).
+function Recognize.isScribble(pts)
+    local n = pts and #pts or 0
+    if n < 8 then return false end
+    local arc_len, min_x, min_y, max_x, max_y = analyzeStroke(pts)
+    local bw, bh = max_x - min_x, max_y - min_y
+    local diag = sqrt(bw * bw + bh * bh)
+    if diag < 22 or arc_len < diag * 2.35 then
+        return false
+    end
+
+    -- Simplify gently to filter jitter and count sharp direction reversals
+    local filtered = { pts[1] }
+    local last = pts[1]
+    for i = 2, n do
+        if segmentLength(last.x, last.y, pts[i].x, pts[i].y) >= 10 then
+            filtered[#filtered + 1] = pts[i]
+            last = pts[i]
+        end
+    end
+    if #filtered < 5 then return false end
+
+    local reversals = 0
+    local left_moves = 0
+    for i = 2, #filtered do
+        if filtered[i].x < filtered[i - 1].x - 8 then
+            left_moves = left_moves + 1
+        end
+    end
+    for i = 2, #filtered - 1 do
+        local a, b, c = filtered[i - 1], filtered[i], filtered[i + 1]
+        local ux, uy = b.x - a.x, b.y - a.y
+        local vx, vy = c.x - b.x, c.y - b.y
+        local lu = sqrt(ux * ux + uy * uy)
+        local lv = sqrt(vx * vx + vy * vy)
+        if lu >= 8 and lv >= 8 then
+            local dot = (ux * vx + uy * vy) / (lu * lv)
+            if dot <= -0.35 then -- > 110 deg reversal
+                reversals = reversals + 1
+            end
+        end
+    end
+    return reversals >= 3 and left_moves >= 2
 end
 
 return Recognize

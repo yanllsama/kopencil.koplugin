@@ -56,9 +56,12 @@ local function captureCurrentScreenJPEG(ui, tmp_path)
         return nil, 0, 0, "buffer allocation failed"
     end
     local ok, err = pcall(function()
+        if plugin then plugin._exporting_hide_ui = true end
         ui.view:paintTo(bb, 0, 0)
+        if plugin then plugin._exporting_hide_ui = false end
         bb:writeJPG(tmp_path, JPEG_QUALITY)
     end)
+    if plugin then plugin._exporting_hide_ui = false end
     bb:free()
     if not ok then
         os.remove(tmp_path)
@@ -334,6 +337,42 @@ function PDFExport.promptAndExportRangePDF(ui, plugin, _)
     }
     UIManager:show(dlg)
     dlg:onShowKeyboard()
+end
+
+function PDFExport.exportAnnotatedPagesPDF(ui, plugin, _)
+    local PageBrowser = require("lib/page_browser")
+    local entries = PageBrowser.collectPages(plugin)
+    if not entries or #entries == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No annotated pages in this book."),
+            timeout = 2.5,
+        })
+        return
+    end
+    local pages = {}
+    for i = 1, #entries do
+        pages[i] = entries[i].page
+    end
+    local dir, base = getExportDir(ui)
+    local out_path = string.format("%s/%s_annotated_%s.pdf", dir, base, os.date("%Y%m%d_%H%M%S"))
+    local busy = InfoMessage:new{
+        text = string.format(_("Exporting %d pages to PDF..."), #pages),
+    }
+    UIManager:show(busy)
+    UIManager:forceRePaint()
+    local count, err = writePagesToPDF(ui, plugin, pages, out_path)
+    UIManager:close(busy)
+    if count > 0 then
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("Exported %d pages to PDF:\n%s"), count, out_path),
+            timeout = 4,
+        })
+    else
+        UIManager:show(InfoMessage:new{
+            text = string.format(_("Export failed: %s"), tostring(err)),
+            timeout = 3,
+        })
+    end
 end
 
 function PDFExport.exportWholeBookPDF(ui, plugin, _)

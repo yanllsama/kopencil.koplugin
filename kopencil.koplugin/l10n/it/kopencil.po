@@ -466,3 +466,207 @@ msgstr "Rapporto segnale stilo"
 
 msgid "Log touch & stylus signals to kopencil_input_report.txt."
 msgstr "Registra i segnali touch e stilo in kopencil_input_report.txt."
+
+msgid "Clear all drawings in book"
+msgstr "Cancella tutti i disegni nel libro"
+
+msgid "Clear drawings on this page"
+msgstr "Cancella i disegni in questa pagina"
+
+msgid "Clear preview cache"
+msgstr "Svuota cache anteprime"
+
+msgid "Enter page range (1-%d).\nExample: %d-%d"
+msgstr "Inserisci l'intervallo di pagine (1-%d).\nEsempio: %d-%d"
+
+msgid "Enter screen page range (1-%d).\nExample: %d-%d\nNote: In EPUB, screen pages depend on your current font size."
+msgstr "Inserisci un intervallo di pagine schermo (1-%d).\nEsempio: %d-%d\nNota: Negli EPUB le pagine dipendono dalla dimensione del carattere."
+
+msgid "Export failed: %s"
+msgstr "Esportazione non riuscita: %s"
+
+msgid "Exported %d pages to PDF:\n%s"
+msgstr "%d pagine esportate in PDF:\n%s"
+
+msgid "Exporting %d pages to PDF..."
+msgstr "Esportazione di %d pagine in PDF..."
+
+msgid "Exporting all %d pages to PDF...\nPlease wait."
+msgstr "Esportazione di tutte le %d pagine in PDF...\nAttendere prego."
+
+msgid "KOPencil: Advanced settings"
+msgstr "KOPencil: Impostazioni avanzate"
+
+msgid "KOPencil: Open toolbar"
+msgstr "KOPencil: Apri barra degli strumenti"
+
+msgid "KOPencil: Toggle drawing"
+msgstr "KOPencil: Attiva/disattiva disegno"
+
+msgid "PDF exported:\n%s"
+msgstr "PDF esportato:\n%s"
+
+msgid "Preview cache cleared."
+msgstr "Cache anteprime svuotata."
+
+msgid "Smart EPUB stylus annotation where ink and drawings follow text as font size changes, plus PDF tracking, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export. Developed by yanllsama."
+msgstr "Annotazione EPUB intelligente con stilo che segue il testo al cambio dimensione, tracciamento PDF, 6 motori penna, astuccio personalizzato, spettro colori ed esportazione PDF/PNG. Sviluppato da yanllsama."
+
+msgid "This page has notes drawn in a different layout or rotation."
+msgstr "Questa pagina contiene note disegnate con un layout o orientamento diverso."
+
+msgid "Updates & About"
+msgstr "Aggiornamenti e Info"
+
+msgid "Add color label"
+msgstr "Aggiungi etichetta colore"
+
+msgid "Annotated Pages"
+msgstr "Pagine annotate"
+
+msgid "Clear"
+msgstr "Cancella"
+
+msgid "Color Label"
+msgstr "Etichetta colore"
+
+msgid "Color Labels"
+msgstr "Etichette colore"
+
+msgid "Delete Selected"
+msgstr "Elimina selezionati"
+
+msgid "Deselect"
+msgstr "Deseleziona"
+
+msgid "Draw a loop around strokes to select, drag to move, recolor or delete."
+msgstr "Disegna un cerchio attorno ai tratti per selezionarli, spostarli, ricolorarli o eliminarli."
+
+msgid "ERASER MODE"
+msgstr "MODALITÀ GOMMA"
+
+msgid "Export annotated pages only (PDF)"
+msgstr "Esporta solo pagine annotate (PDF)"
+
+msgid "Hide drawings temporarily"
+msgstr "Nascondi temporaneamente i disegni"
+
+msgid "Highlighter"
+msgstr "Evidenziatore"
+
+msgid "KOPencil: Hide/Show drawings"
+msgstr "KOPencil: Nascondi/mostra disegni"
+
+msgid "KOPencil: Next annotated page"
+msgstr "KOPencil: Pagina annotata successiva"
+
+msgid "KOPencil: Previous annotated page"
+msgstr "KOPencil: Pagina annotata precedente"
+
+msgid "Label"
+msgstr "Etichetta"
+
+msgid "Lasso"
+msgstr "Lazo"
+
+msgid "Modulate pen stroke thickness using hardware pen pressure."
+msgstr "Regola lo spessore del tratto in base alla pressione della penna."
+
+msgid "Move (Drag)"
+msgstr "Sposta (Trascina)"
+
+msgid "No annotated pages in this book."
+msgstr "Nessuna pagina annotata in questo libro."
+
+msgid "Nothing to redo."
+msgstr "Nulla da ripetere."
+
+msgid "Page"
+msgstr "Pagina"
+
+msgid "Partial"
+msgstr "Parziale"
+
+msgid "Pause at stroke end to snap lines, arrows, brackets, boxes & circles."
+msgstr "Fermati a fine tratto per linee, frecce, parentesi, riquadri e cerchi."
+
+msgid "Quickly zigzag over ink to erase without switching tools."
+msgstr "Scarabocchia velocemente sui tratti per cancellarli senza cambiare strumento."
+
+msgid "STAMPS"
+msgstr "TIMBRI"
+
+msgid "Save"
+msgstr "Salva"
+
+msgid "Scribble to erase"
+msgstr "Scarabocchia per cancellare"
+
+msgid "Selected %d stroke(s) — drag inside box to move"
+msgstr "%d tratto/i selezionato/i — trascina nel riquadro per spostare"
+
+msgid "Stamps"
+msgstr "Timbri"
+
+msgid "Stylus pressure sensitivity"
+msgstr "Sensibilità alla pressione della penna"
+
+msgid "Tap anywhere on the page with your stylus to place a stamp."
+msgstr "Tocca un punto qualsiasi della pagina con la penna per applicare un timbro."
+
+msgid "Whole"
+msgstr "Intero"
+
+msgid "e.g. Important, Quote, Research"
+msgstr "es. Importante, Citazione, Ricerca"
+
+msgid "strokes"
+msgstr "tratti"
+
+msgid "Auto reading stamps"
+msgstr "Timbri di lettura automatici"
+
+msgid "Pause after drawing checkmark, star or question mark to snap cleanly."
+msgstr "Fermati dopo aver disegnato spunta, stella o punto interrogativo."
+
+msgid "Freehand eraser"
+msgstr "Gomma libera"
+
+msgid "Area eraser"
+msgstr "Gomma per area"
+
+msgid "Drag a rectangle over drawings or objects to select, move, recolor or delete."
+msgstr "Trascina un rettangolo su disegni o oggetti per selezionare, spostare, ricolorare o eliminare."
+
+msgid "Freehand"
+msgstr "Mano libera"
+
+msgid "Rectangle"
+msgstr "Rettangolo"
+
+msgid "SELECTION MODE"
+msgstr "MODALITÀ SELEZIONE"
+
+msgid "Stroke eraser"
+msgstr "Gomma per tratto"
+
+msgid "No drawings on this page."
+msgstr "Nessun disegno in questa pagina."
+
+msgid "Clear all drawings on this page?"
+msgstr "Cancellare tutti i disegni di questa pagina?"
+
+msgid "No drawings in this book."
+msgstr "Nessun disegno in questo libro."
+
+msgid "DELETE"
+msgstr "ELIMINA"
+
+msgid "This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"
+msgstr "Questo eliminerà definitivamente tutti i disegni di questo libro.\nDigita \"%s\" per confermare:"
+
+msgid "All drawings in this book have been deleted."
+msgstr "Tutti i disegni di questo libro sono stati eliminati."
+
+msgid "Please type \"%s\" to confirm."
+msgstr "Digita \"%s\" per confermare."

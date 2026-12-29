@@ -22,10 +22,13 @@ LuaJIT / Lua 5.1 compatible.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local CenterContainer = require("ui/widget/container/centercontainer")
+local ColorLabels = require("lib/color_labels")
+local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
 local EraserRing = require("lib/eraser_ring")
+local Features = require("lib/features")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geo = require("lib/geometry")
 local Geom = require("ui/geometry")
@@ -33,6 +36,9 @@ local GroupBookmarks = require("lib/group_bookmarks")
 local I18n = require("lib/i18n")
 local ImageWidget = require("ui/widget/imagewidget")
 local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local Lasso = require("lib/lasso")
+local PageBrowser = require("lib/page_browser")
 local PdfExport = require("lib/pdf_export")
 local PenCase = require("lib/pen_case")
 local PenEngine = require("lib/pen_engine")
@@ -64,6 +70,7 @@ local TOOL_PEN         = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
 local TOOL_ACCENT      = "accent"
 local TOOL_ERASER      = "eraser"
+local TOOL_LASSO       = "lasso"
 
 local KOPencil = WidgetContainer:extend{
     name = "kopencil",
@@ -114,6 +121,12 @@ function KOPencil:init()
     self.night_mode_true_colors = true
     self.eraser_ring_enabled = true
     self.hold_to_straighten = true
+    self.scribble_erase_enabled = true
+    self.pressure_sensitivity = false
+    self.eraser_mode = "stroke" -- "stroke" | "partial"
+    self.lasso_mode = "freehand" -- "freehand" | "rect"
+    self.drawings_hidden = false
+    self.color_labels = {}
     self.pen_straight_line = false
     self.highlighter_straight_line = false
     self.experimental_color_picker = true
@@ -130,9 +143,11 @@ function KOPencil:init()
     self._marker = TextMarker.new(self)
     self._groups = GroupBookmarks.new(self)
     self._bridge = StylusBridge.new(self)
+    self._lasso = Lasso.new(self)
     self.strokes = self._store.items
     self.page_strokes = self._store.by_page
     self.undo_stack = self._store.history
+    self.redo_stack = self._store.redo_history
     self.annotation_groups = self._groups.groups
 
     self._live_stroke = nil
@@ -174,11 +189,35 @@ function KOPencil:init()
     end
     if self.view then
         self.view:registerViewModule("kopencil_strokes", self)
+        self:installNightModeHighlightHook()
     end
     if self.auto_update_check then
         UIManager:scheduleIn(6, function()
             pcall(Updater.check, self, PLUGIN_DIR, _, true)
         end)
+    end
+end
+
+function KOPencil:installNightModeHighlightHook()
+    local view = self.view
+    if not (view and type(view.drawHighlightRect) == "function") then return end
+    if view._kopencil_nm_hl_hooked then return end
+    view._kopencil_nm_hl_hooked = true
+    local orig_draw = view.drawHighlightRect
+    local plugin_ref = self
+    view.drawHighlightRect = function(v_self, bb, _x, _y, rect, drawer, color, draw_note_mark)
+        if plugin_ref and plugin_ref:isEnabled() and plugin_ref.night_mode_true_colors
+                and Screen and Screen.night_mode
+                and drawer == "lighten" and color
+                and bb and bb.getInverse and bb:getInverse() == 0 then
+            -- Never use `color ~= nil` on Blitbuffer FFI cdata (triggers __eq metamethod!).
+            -- Pre-invert hue-preservingly so hardware night mode shows true highlight colors.
+            local ok_c, resolved = pcall(Wash.resolveColor, color, nil, true)
+            if ok_c and resolved then
+                color = resolved
+            end
+        end
+        return orig_draw(v_self, bb, _x, _y, rect, drawer, color, draw_note_mark)
     end
 end
 
@@ -205,6 +244,43 @@ function KOPencil:onDispatcherRegisterActions()
         title = _("KOPencil: Advanced settings"),
         reader = true,
     })
+    if Features.isEnabled("hide_drawings") then
+        Dispatcher:registerAction("kopencil_hide_drawings", {
+            category = "none",
+            event = "KOPencilToggleHideDrawings",
+            title = _("KOPencil: Hide/Show drawings"),
+            reader = true,
+        })
+    end
+    if Features.isEnabled("annotated_pages_browser") then
+        Dispatcher:registerAction("kopencil_next_annotated", {
+            category = "none",
+            event = "KOPencilNextAnnotatedPage",
+            title = _("KOPencil: Next annotated page"),
+            reader = true,
+        })
+        Dispatcher:registerAction("kopencil_prev_annotated", {
+            category = "none",
+            event = "KOPencilPrevAnnotatedPage",
+            title = _("KOPencil: Previous annotated page"),
+            reader = true,
+        })
+    end
+end
+
+function KOPencil:onKOPencilToggleHideDrawings()
+    self:toggleDrawingsVisibility()
+    return true
+end
+
+function KOPencil:onKOPencilNextAnnotatedPage()
+    PageBrowser.jumpRelative(self, 1, _)
+    return true
+end
+
+function KOPencil:onKOPencilPrevAnnotatedPage()
+    PageBrowser.jumpRelative(self, -1, _)
+    return true
 end
 
 function KOPencil:onKOPencilToggle()
@@ -227,9 +303,10 @@ function KOPencil:loadSettings()
         or G_reader_settings:readSetting("pencil_annotation_settings")
     if type(saved) == "table" then
         local bool_keys = {
-            "modern_ui_enabled", "toolbar_show_undo", "quick_trigger_enabled",
+            "toolbar_show_undo", "quick_trigger_enabled",
             "smart_epub_reflow", "clean_highlighter_wash", "night_mode_true_colors",
-            "eraser_ring_enabled", "hold_to_straighten", "pen_straight_line",
+            "eraser_ring_enabled", "hold_to_straighten", "scribble_erase_enabled",
+            "pressure_sensitivity", "pen_straight_line",
             "highlighter_straight_line", "experimental_color_picker",
             "experimental_text_highlight", "experimental_bookmark_sync",
             "swap_eraser_and_highlighter", "auto_update_check",
@@ -238,6 +315,9 @@ function KOPencil:loadSettings()
         for _, k in ipairs(bool_keys) do
             if saved[k] ~= nil then self[k] = (saved[k] == true) end
         end
+        if saved.eraser_mode then self.eraser_mode = saved.eraser_mode end
+        if saved.lasso_mode then self.lasso_mode = saved.lasso_mode end
+        if type(saved.color_labels) == "table" then self.color_labels = saved.color_labels end
         if saved.toolbar_position then self.toolbar_position = saved.toolbar_position end
         if saved.quick_trigger_corner then self.quick_trigger_corner = saved.quick_trigger_corner end
         if saved.highlight_after_action then self.highlight_after_action = saved.highlight_after_action end
@@ -296,6 +376,11 @@ function KOPencil:saveSettings()
         night_mode_true_colors      = self.night_mode_true_colors,
         eraser_ring_enabled         = self.eraser_ring_enabled,
         hold_to_straighten          = self.hold_to_straighten,
+        scribble_erase_enabled      = self.scribble_erase_enabled,
+        pressure_sensitivity        = self.pressure_sensitivity,
+        eraser_mode                 = self.eraser_mode,
+        lasso_mode                  = self.lasso_mode,
+        color_labels                = self.color_labels,
         pen_straight_line           = self.pen_straight_line,
         highlighter_straight_line   = self.highlighter_straight_line,
         experimental_color_picker   = self.experimental_color_picker,
@@ -338,6 +423,12 @@ end
 
 function KOPencil:onFlushSettings()
     self:flushPendingSave()
+end
+
+function KOPencil:onResume()
+    if self:isEnabled() and self._bridge then
+        self._bridge:ensureAttached()
+    end
 end
 
 function KOPencil:onCloseDocument()
@@ -460,8 +551,23 @@ function KOPencil:getCurrentPage()
         return (self.view and self.view.state and self.view.state.page)
             or self.ui.paging.current_page or 1
     end
-    -- EPUB / rolling mode: derive authoritative page number from CREngine XPointer
+    -- EPUB / rolling mode: use the actual displayed page number (doc:getCurrentPage /
+    -- rolling.current_page / view.state.page) BEFORE getXPointer! On blank chapter-break
+    -- pages, CREngine's getXPointer() snaps to the next chapter's text node, which would
+    -- falsely return page+1 and leak the next page's strokes onto the blank page.
     local doc = self.ui.document
+    if doc and doc.getCurrentPage then
+        local ok, p = pcall(doc.getCurrentPage, doc)
+        if ok and type(p) == "number" and p > 0 then
+            return p
+        end
+    end
+    if self.ui.rolling and type(self.ui.rolling.current_page) == "number" and self.ui.rolling.current_page > 0 then
+        return self.ui.rolling.current_page
+    end
+    if self.view and self.view.state and type(self.view.state.page) == "number" and self.view.state.page > 0 then
+        return self.view.state.page
+    end
     if doc and doc.getXPointer then
         local xp = doc:getXPointer()
         if xp and doc.getPageFromXPointer then
@@ -469,7 +575,7 @@ function KOPencil:getCurrentPage()
         end
         if xp then return xp end
     end
-    return (self.view and self.view.state and self.view.state.page) or 1
+    return 1
 end
 
 function KOPencil:getStrokeCurrentPage(stroke)
@@ -484,16 +590,22 @@ end
 function KOPencil:isOverlayActive(x, y)
     local stack = UIManager._window_stack
     if not stack or #stack <= 1 then return false end
+    local sw, sh = Screen:getWidth(), Screen:getHeight()
     for i = #stack, 2, -1 do
         local w = stack[i] and stack[i].widget
         if w and not w.invisible then
-            -- For non-modal docked strip, allow drawing outside its own bounds
-            if w == self._toolbar_widget and w.is_docked and x and y and w.dimen then
-                local d = w.dimen
-                if x >= d.x and x <= d.x + d.w and y >= d.y and y <= d.y + d.h then
-                    return true
-                end
-            else
+            local d = w.dimen or (type(w[1]) == "table" and w[1].dimen) or nil
+            -- Modal widgets or full-screen dialogs always capture stylus input everywhere.
+            if w.modal or not (x and y and d and d.x and d.y and d.w and d.h) then
+                return true
+            end
+            local covers_screen = (d.w >= sw * 0.85 and d.h >= sh * 0.85)
+            if covers_screen then
+                return true
+            end
+            -- Non-modal floating/docked widgets (toolbar strip, plugin badges, small toasts)
+            -- only block stylus input inside their own bounding box.
+            if x >= d.x and x <= d.x + d.w and y >= d.y and y <= d.y + d.h then
                 return true
             end
         end
@@ -525,6 +637,9 @@ function KOPencil:handleQuickTriggerStylus(is_down)
                 self.highlighter_straight_line = not self.highlighter_straight_line
                 self:saveSettings()
                 self:refreshQuickTrigger()
+            elseif self.current_tool == TOOL_ERASER and Features.isEnabled("smart_eraser_modes") then
+                self:setEraserMode((self.eraser_mode == "partial") and "stroke" or "partial")
+                self:refreshQuickTrigger()
             end
         end
         UIManager:scheduleIn(0.45, self._qt_hold_timer)
@@ -550,11 +665,44 @@ end
 -- ============================================================================
 
 function KOPencil:setTool(tool)
-    if tool == TOOL_PEN or tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT or tool == TOOL_ERASER then
+    if tool == TOOL_PEN or tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT or tool == TOOL_ERASER
+            or (tool == TOOL_LASSO and Features.isEnabled("lasso_select")) then
+        if self._lasso and tool ~= TOOL_LASSO then
+            self._lasso:clear(true)
+        end
         self.current_tool = tool
         self:resetHardwareToolStates()
         self:saveSettings()
         self:refreshQuickTrigger()
+    end
+end
+
+function KOPencil:setEraserMode(mode)
+    if mode == "stroke" or mode == "partial" then
+        self.eraser_mode = mode
+        self:saveSettings()
+    end
+end
+
+function KOPencil:setLassoMode(mode)
+    if mode == "freehand" or mode == "rect" then
+        self.lasso_mode = mode
+        self:saveSettings()
+    end
+end
+
+function KOPencil:toggleDrawingsVisibility()
+    if not Features.isEnabled("hide_drawings") then return end
+    self.drawings_hidden = not self.drawings_hidden
+    if self._lasso then self._lasso:clear(false) end
+    if self.view and Screen and Screen.bb then
+        self.view:paintTo(Screen.bb, 0, 0)
+        if self._toolbar_widget and self._toolbar_widget.paintTo then
+            self._toolbar_widget:paintTo(Screen.bb, 0, 0)
+        end
+        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
+    elseif self.view then
+        UIManager:setDirty(self.view, "ui")
     end
 end
 
@@ -655,7 +803,7 @@ end
 -- Stylus Input Dispatcher (Draw / Erase / Native Highlight)
 -- ============================================================================
 
-function KOPencil:processStylusSample(is_down, x, y, role)
+function KOPencil:processStylusSample(is_down, x, y, role, pressure)
     if is_down then
         if not self._live_session_role then
             self:cancelDelayedRefresh()
@@ -664,11 +812,19 @@ function KOPencil:processStylusSample(is_down, x, y, role)
             if eff_role == "nib" then
                 if self.current_tool == TOOL_ERASER then
                     eff_role = "eraser"
+                elseif self.current_tool == TOOL_LASSO and Features.isEnabled("lasso_select") then
+                    eff_role = "lasso"
                 elseif self.current_tool == TOOL_ACCENT and self.experimental_text_highlight then
                     eff_role = "highlight"
                 end
             elseif eff_role == "highlight" and not self.experimental_text_highlight then
                 eff_role = "nib_accent"
+            end
+
+            -- Auto-unhide drawings if user starts drawing/erasing while hidden
+            if self.drawings_hidden and (eff_role ~= "highlight") then
+                self.drawings_hidden = false
+                if self.view then UIManager:setDirty(self.view, "ui") end
             end
 
             self._live_session_role = eff_role
@@ -677,13 +833,20 @@ function KOPencil:processStylusSample(is_down, x, y, role)
 
             if eff_role == "eraser" then
                 self._erasing_deleted = {}
+                self._erasing_replaced_old = {}
+                self._erasing_replaced_new = {}
+                self._erasing_created_set = {}
                 self._erase_dirty_bounds = nil
+                self._erase_prev_x = x
+                self._erase_prev_y = y
                 self:eraseAtPoint(x, y, true)
+            elseif eff_role == "lasso" then
+                self._lasso:begin(x, y)
             elseif eff_role == "highlight" then
                 self._marker:begin(x, y)
             else
                 local stroke_tool = (eff_role == "nib_accent") and TOOL_ACCENT or self.current_tool
-                self:beginLiveStroke(stroke_tool, x, y)
+                self:beginLiveStroke(stroke_tool, x, y, pressure)
                 if self.experimental_color_picker then
                     self:armHoldPicker(x, y)
                 end
@@ -696,11 +859,13 @@ function KOPencil:processStylusSample(is_down, x, y, role)
                 local r = self._live_session_role
                 if r == "eraser" then
                     self:eraseAtPoint(x, y, false)
+                elseif r == "lasso" then
+                    self._lasso:move(x, y)
                 elseif r == "highlight" then
                     self._marker:extend(x, y)
                 else
                     self:trackHoldPickerMotion(x, y)
-                    self:appendLivePoint(x, y)
+                    self:appendLivePoint(x, y, pressure)
                 end
                 self._last_pen_x = x
                 self._last_pen_y = y
@@ -713,6 +878,9 @@ function KOPencil:processStylusSample(is_down, x, y, role)
             return true
         elseif r == "eraser" then
             self:endEraseSession()
+        elseif r == "lasso" then
+            self._live_session_role = nil
+            self._lasso:finish()
         elseif r == "highlight" then
             self._marker:commit()
             self._live_session_role = nil
@@ -733,17 +901,15 @@ function KOPencil:resolveStrokeColor(color, color_name)
     if self.night_mode_true_colors then
         return Wash.resolveColor(color, color_name, Screen.night_mode)
     end
-    if Screen.night_mode and color_name ~= "Black" and color_name ~= "Gray" and color and color.invert then
-        return color:invert()
-    end
     return color or Blitbuffer.COLOR_BLACK
 end
 
-function KOPencil:beginLiveStroke(tool, x, y)
+function KOPencil:beginLiveStroke(tool, x, y, pressure)
     local ts = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
     local draw_col = self:resolveStrokeColor(ts.color, ts.color_name)
     local is_hl = (tool == TOOL_HIGHLIGHTER or tool == TOOL_ACCENT)
 
+    self:cancelDelayedRefresh()
     self:cancelStraightenTimer()
     self._straighten_snapped = false
     self._live_wash = nil
@@ -768,7 +934,7 @@ function KOPencil:beginLiveStroke(tool, x, y)
     }
     self._live_dirty = nil
     self._last_refresh_ts = time.now()
-    self:appendLivePoint(x, y)
+    self:appendLivePoint(x, y, pressure)
 end
 
 function KOPencil:drawMarkerSegmentFallback(bb, x1, y1, x2, y2, width, tint)
@@ -781,7 +947,7 @@ function KOPencil:drawMarkerSegmentFallback(bb, x1, y1, x2, y2, width, tint)
     end
 end
 
-function KOPencil:appendLivePoint(x, y)
+function KOPencil:appendLivePoint(x, y, pressure)
     local st = self._live_stroke
     if not st or self._straighten_snapped then return end
 
@@ -791,12 +957,15 @@ function KOPencil:appendLivePoint(x, y)
         return
     end
     local n = n_prev + 1
-    pts[n] = { x = x, y = y }
+    local use_pressure = Features.isEnabled("pressure_sensitivity") and self.pressure_sensitivity
+        and st.tool == TOOL_PEN and type(pressure) == "number" and pressure > 0
+    pts[n] = use_pressure and { x = x, y = y, p = pressure } or { x = x, y = y }
 
     local is_hl = (st.tool == TOOL_HIGHLIGHTER or st.tool == TOOL_ACCENT)
+    local p_mult = use_pressure and PenEngine.pressureScale(pressure) or 1.0
     local w = is_hl and max(12, (st.width or 3) * 3) or (st.width or 3)
     local col = st.draw_color
-    local pad = floor(w * 0.5) + 3
+    local pad = floor(w * max(1.0, p_mult) * 0.5) + 3
     local dx0, dy0, dx1, dy1
 
     if n == 1 then
@@ -808,7 +977,7 @@ function KOPencil:appendLivePoint(x, y)
                 Screen.bb:multiplyRectRGB(x - half, y - half, w, w, Wash.toHighlighterTint(col))
             end
         else
-            PenEngine.drawSegment(Screen.bb, x, y, x, y, w, col, st.pen_style, 1.0, st.draw_chromatic)
+            PenEngine.drawSegment(Screen.bb, x, y, x, y, w, col, st.pen_style, p_mult, st.draw_chromatic)
         end
         dx0, dy0, dx1, dy1 = x - pad, y - pad, x + pad, y + pad
     else
@@ -820,7 +989,7 @@ function KOPencil:appendLivePoint(x, y)
                 self:drawMarkerSegmentFallback(Screen.bb, prev.x, prev.y, x, y, w, Wash.toHighlighterTint(col))
             end
         else
-            PenEngine.drawSegment(Screen.bb, prev.x, prev.y, x, y, w, col, st.pen_style, 1.0, st.draw_chromatic)
+            PenEngine.drawSegment(Screen.bb, prev.x, prev.y, x, y, w, col, st.pen_style, p_mult, st.draw_chromatic)
         end
         dx0 = min(prev.x, x) - pad
         dy0 = min(prev.y, y) - pad
@@ -925,10 +1094,19 @@ function KOPencil:finishLiveStroke(silent_cancel)
     end
 
     local st = self._live_stroke
+    local tail_dirty = self._live_dirty
     self._live_stroke = nil
     self._live_dirty = nil
     if not st or silent_cancel or not st.points or #st.points == 0 then
         return
+    end
+
+    -- Scribble-to-Erase: rapid zigzag over existing strokes deletes them instead of saving ink
+    if Features.isEnabled("scribble_erase") and self.scribble_erase_enabled
+            and not was_snapped and st.tool == TOOL_PEN and Recognize.isScribble(st.points) then
+        if self:tryScribbleErase(st.points) then
+            return
+        end
     end
 
     local auto_snapped, snap_rect = false, nil
@@ -956,14 +1134,21 @@ function KOPencil:finishLiveStroke(silent_cancel)
         Screen:refreshUI(snap_rect.x, snap_rect.y, snap_rect.w, snap_rect.h)
     elseif is_hl and bbox then
         Screen:refreshUI(bbox.x, bbox.y, bbox.w, bbox.h)
-    elseif st.draw_chromatic and b then
-        -- Defer Kaleido 3 color UI refresh by 0.35s so consecutive handwritten letters NEVER stall
-        -- between strokes, then snap the entire word's exact box to true RGB in one pass!
-        local padded = { x0 = b.x0 - pad, y0 = b.y0 - pad, x1 = b.x1 + pad, y1 = b.y1 + pad }
-        self._pending_color_bounds = Geo.mergeBounds(self._pending_color_bounds, padded)
-        self:scheduleColorFlush()
     else
-        self:scheduleDelayedRefresh("fast")
+        -- Flush any remaining live tail immediately in fast mode so stroke tips never lag
+        if tail_dirty then
+            local tail_rect = Geo.clampRect(tail_dirty.x0, tail_dirty.y0, tail_dirty.x1, tail_dirty.y1, 0, Screen:getWidth(), Screen:getHeight())
+            if tail_rect then
+                Screen:refreshFast(tail_rect.x, tail_rect.y, tail_rect.w, tail_rect.h)
+            end
+        end
+        -- For chromatic ink on color e-ink (Kaleido 3), snap the whole finished word to true RGB
+        -- once after the pen lifts and pauses (cancelled immediately if another stroke begins).
+        if st.draw_chromatic and b then
+            local padded = { x0 = b.x0 - pad, y0 = b.y0 - pad, x1 = b.x1 + pad, y1 = b.y1 + pad }
+            self._pending_color_bounds = Geo.mergeBounds(self._pending_color_bounds, padded)
+            self:scheduleColorFlush()
+        end
     end
 end
 
@@ -1055,18 +1240,98 @@ function KOPencil:trackHoldPickerMotion(x, y)
     end
 end
 
--- ============================================================================
--- Eraser & Undo
--- ============================================================================
-
-function KOPencil:eraseAtPoint(x, y, first_touch)
+function KOPencil:tryScribbleErase(scribble_pts)
+    local sb = Geo.computeBounds(scribble_pts)
+    if not sb then return false end
     local page = self:getCurrentPage()
-    local radius = max(8, floor((self.tool_settings[TOOL_ERASER].width or 20) * 0.55))
     local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
     local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
     local view_key = use_reflow and ReflowAnchor.getViewKey(self.ui, page, layout_key) or nil
 
     local hit_indices = {}
+    local dirty = { x0 = sb.x0, y0 = sb.y0, x1 = sb.x1, y1 = sb.y1 }
+    for idx = 1, #self.strokes do
+        local st = self.strokes[idx]
+        if st then
+            local pts = nil
+            if use_reflow and st.anchor then
+                if ReflowAnchor.isStrokeOnPage(self.ui, st, page, layout_key) then
+                    local res = ReflowAnchor.resolveStroke(self.ui, st, page, view_key, layout_key, true)
+                    if res then pts = res.points end
+                end
+            elseif st.page == page then
+                pts = st.points
+            end
+            if pts and #pts > 0 then
+                local b = Geo.computeBounds(pts)
+                if b and Geo.boundsNear(sb, b, 10) then
+                    -- Require genuine direct polyline intersection (>= 2 scribble points within 14px)
+                    -- so cursive handwriting next to existing letters never accidentally erases them.
+                    local touches = 0
+                    local step = max(1, floor(#scribble_pts / 24))
+                    for si = 1, #scribble_pts, step do
+                        if Geo.hitsPolyline(scribble_pts[si].x, scribble_pts[si].y, pts, 14) then
+                            touches = touches + 1
+                            if touches >= 2 then break end
+                        end
+                    end
+                    if touches >= 2 then
+                        hit_indices[#hit_indices + 1] = idx
+                        dirty = Geo.mergeBounds(dirty, b)
+                    end
+                end
+            end
+        end
+    end
+    if #hit_indices == 0 then return false end
+
+    local removed = {}
+    for i = #hit_indices, 1, -1 do
+        removed[#removed + 1] = table.remove(self.strokes, hit_indices[i])
+    end
+    self._store:rebuildIndex()
+    self._store:recordDeletion(removed)
+    self._groups:rebuildFromStrokes(self.strokes)
+    self:scheduleDeferredSave()
+
+    local rect = Geo.clampRect(dirty.x0, dirty.y0, dirty.x1, dirty.y1, 20, Screen:getWidth(), Screen:getHeight())
+    if self.view and Screen and Screen.bb then
+        self.view:paintTo(Screen.bb, 0, 0)
+        if rect then
+            Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
+        else
+            UIManager:setDirty(self.view, "ui")
+        end
+    end
+    return true
+end
+
+-- ============================================================================
+-- Eraser & Undo / Redo
+-- ============================================================================
+
+function KOPencil:eraseAtPoint(x, y, first_touch)
+    local page = self:getCurrentPage()
+    -- Match the exact on-screen EraserRing radius so what the user touches inside the ring is erased 1:1!
+    local radius = max(10, floor(self.tool_settings[TOOL_ERASER].width or 20))
+    local emode = Features.isEnabled("smart_eraser_modes") and (self.eraser_mode or "stroke") or "stroke"
+    local px = first_touch and x or (self._erase_prev_x or x)
+    local py = first_touch and y or (self._erase_prev_y or y)
+    self._erase_prev_x = x
+    self._erase_prev_y = y
+
+    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
+    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
+    local view_key = use_reflow and ReflowAnchor.getViewKey(self.ui, page, layout_key) or nil
+
+    local seg_b = {
+        x0 = min(px, x), y0 = min(py, y),
+        x1 = max(px, x), y1 = max(py, y),
+    }
+
+    local hit_indices = {}
+    local hit_pts_map = {}
+    local hit_other_segs = {}
     local dirty_bounds = nil
 
     for idx = 1, #self.strokes do
@@ -1079,10 +1344,19 @@ function KOPencil:eraseAtPoint(x, y, first_touch)
                     if res then
                         pts_to_test = res.points
                         if res.extra_segments then
-                            for _, seg in ipairs(res.extra_segments) do
-                                if Geo.hitsPolyline(x, y, seg, radius + (res.width or 3) * 0.5) then
+                            local is_hl = (st.tool == TOOL_HIGHLIGHTER or st.tool == TOOL_ACCENT)
+                            local seg_r = radius + (is_hl and max(10, (st.width or 7) * 1.5) or (res.width or 3))
+                            for si, seg in ipairs(res.extra_segments) do
+                                local sb = Geo.computeBounds(seg)
+                                if sb and Geo.boundsNear(seg_b, sb, seg_r) and Geo.hitsPolyline(x, y, seg, seg_r) then
                                     hit_indices[#hit_indices + 1] = idx
-                                    dirty_bounds = Geo.mergeBounds(dirty_bounds, Geo.computeBounds(seg))
+                                    hit_pts_map[idx] = seg
+                                    local others = {}
+                                    for oi, oseg in ipairs(res.extra_segments) do
+                                        if oi ~= si then others[#others + 1] = oseg end
+                                    end
+                                    if #others > 0 then hit_other_segs[idx] = others end
+                                    dirty_bounds = Geo.mergeBounds(dirty_bounds, sb)
                                     pts_to_test = nil
                                     break
                                 end
@@ -1094,45 +1368,121 @@ function KOPencil:eraseAtPoint(x, y, first_touch)
                 pts_to_test = st.points
             end
 
-            if pts_to_test and Geo.hitsPolyline(x, y, pts_to_test, radius + (st.width or 3) * 0.5) then
-                hit_indices[#hit_indices + 1] = idx
-                dirty_bounds = Geo.mergeBounds(dirty_bounds, Geo.computeBounds(pts_to_test))
+            if pts_to_test and #pts_to_test > 0 then
+                local is_hl = (st.tool == TOOL_HIGHLIGHTER or st.tool == TOOL_ACCENT)
+                local hit_r = radius + (is_hl and max(10, (st.width or 7) * 1.5) or (st.width or 3) * 0.5)
+                local sb = Geo.computeBounds(pts_to_test)
+                if sb and Geo.boundsNear(seg_b, sb, hit_r) then
+                    local hit = Geo.hitsPolyline(x, y, pts_to_test, hit_r)
+                        or (not first_touch and (
+                            Geo.hitsPolyline(px, py, pts_to_test, hit_r)
+                            or Geo.hitsPolyline(floor((px + x) * 0.5), floor((py + y) * 0.5), pts_to_test, hit_r)
+                        ))
+                    if hit then
+                        hit_indices[#hit_indices + 1] = idx
+                        hit_pts_map[idx] = pts_to_test
+                        dirty_bounds = Geo.mergeBounds(dirty_bounds, sb)
+                    end
+                end
             end
         end
     end
 
     if #hit_indices > 0 then
         local removed = {}
+        local created = {}
         for i = #hit_indices, 1, -1 do
             local ridx = hit_indices[i]
-            removed[#removed + 1] = table.remove(self.strokes, ridx)
+            local orig = table.remove(self.strokes, ridx)
+            removed[#removed + 1] = orig
+            local src_pts = hit_pts_map[ridx] or (orig and orig.points)
+            if emode == "partial" and orig and src_pts and #src_pts >= 2 then
+                -- Swept-segment cut: for wide highlighter bands, compensate for round brush half-width
+                -- so the visible white gap matches the exact on-screen eraser ring diameter!
+                local is_hl = (orig.tool == TOOL_HIGHLIGHTER or orig.tool == TOOL_ACCENT)
+                local hl_half = is_hl and floor(max(12, (orig.width or 7) * 3) * 0.5) or 0
+                local cut_r = is_hl and radius or max(10, radius + floor((orig.width or 3) * 0.5))
+                local pieces = StrokeStore.splitPointsAtSegment(src_pts, px, py, x, y, cut_r, hl_half)
+                local function addPiece(seg_pts)
+                    local piece = {
+                        page = orig.page, tool = orig.tool, pen_style = orig.pen_style,
+                        points = seg_pts, width = orig.width, color = orig.color,
+                        draw_color = orig.draw_color, draw_chromatic = orig.draw_chromatic,
+                        color_name = orig.color_name, color_hex = orig.color_hex,
+                        alpha = orig.alpha, datetime = orig.datetime,
+                        _needs_reanchor = true,
+                        _erased_split = true,
+                    }
+                    self.strokes[#self.strokes + 1] = piece
+                    created[#created + 1] = piece
+                end
+                for _, seg_pts in ipairs(pieces) do
+                    addPiece(seg_pts)
+                end
+                if hit_other_segs[ridx] then
+                    for _, oseg in ipairs(hit_other_segs[ridx]) do
+                        addPiece(oseg)
+                    end
+                end
+            end
         end
         self._store:rebuildIndex()
-        if self._erasing_deleted then
+        if emode == "partial" then
+            self._erasing_replaced_old = self._erasing_replaced_old or {}
+            self._erasing_replaced_new = self._erasing_replaced_new or {}
+            self._erasing_created_set = self._erasing_created_set or {}
+            for _, s in ipairs(removed) do
+                if self._erasing_created_set[s] then
+                    -- Intermediate piece created earlier in THIS same drag session:
+                    -- drop it from new_strokes and NEVER add it to old_strokes (prevents
+                    -- stacked duplicate highlighters turning orange/red/black on Undo!).
+                    self._erasing_created_set[s] = nil
+                    for k = #self._erasing_replaced_new, 1, -1 do
+                        if self._erasing_replaced_new[k] == s then
+                            table.remove(self._erasing_replaced_new, k)
+                            break
+                        end
+                    end
+                else
+                    self._erasing_replaced_old[#self._erasing_replaced_old + 1] = s
+                end
+            end
+            for _, s in ipairs(created) do
+                self._erasing_created_set[s] = true
+                self._erasing_replaced_new[#self._erasing_replaced_new + 1] = s
+            end
+        elseif self._erasing_deleted then
             for _, s in ipairs(removed) do
                 self._erasing_deleted[#self._erasing_deleted + 1] = s
             end
         end
-        if self._eraser_ring_state then
-            EraserRing.discard(self._eraser_ring_state)
+        local pad = max(24, radius * 2)
+        if dirty_bounds then
+            self._erase_dirty_bounds = Geo.mergeBounds(self._erase_dirty_bounds, {
+                x0 = dirty_bounds.x0 - pad, y0 = dirty_bounds.y0 - pad,
+                x1 = dirty_bounds.x1 + pad, y1 = dirty_bounds.y1 + pad,
+            })
         end
-        if self.view and Screen and Screen.bb then
-            self.view:paintTo(Screen.bb, 0, 0)
-            local pad = max(24, radius * 2)
-            if dirty_bounds then
-                self._erase_dirty_bounds = Geo.mergeBounds(self._erase_dirty_bounds, {
-                    x0 = dirty_bounds.x0 - pad, y0 = dirty_bounds.y0 - pad,
-                    x1 = dirty_bounds.x1 + pad, y1 = dirty_bounds.y1 + pad,
-                })
+        if emode == "partial" then
+            -- Zero-lag freehand erasing: do NOT repaint the whole book/highlighters on every drag frame!
+            -- Just move the live eraser ring; full clean repaint runs once when stylus lifts.
+            if self.eraser_ring_enabled and self._eraser_ring_state then
+                EraserRing.moveTo(self._eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, first_touch)
             end
-            local rect = dirty_bounds and Geo.clampRect(dirty_bounds.x0, dirty_bounds.y0, dirty_bounds.x1, dirty_bounds.y1, pad, Screen:getWidth(), Screen:getHeight())
-            if rect then
-                -- Fast A2 refresh during live erasing keeps eraser response instantaneous
-                Screen:refreshFast(rect.x, rect.y, rect.w, rect.h)
+        else
+            if self._eraser_ring_state then
+                EraserRing.discard(self._eraser_ring_state)
             end
-        end
-        if self.eraser_ring_enabled and self._eraser_ring_state then
-            EraserRing.moveTo(self._eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, true)
+            if self.view and Screen and Screen.bb then
+                self.view:paintTo(Screen.bb, 0, 0)
+                local rect = dirty_bounds and Geo.clampRect(dirty_bounds.x0, dirty_bounds.y0, dirty_bounds.x1, dirty_bounds.y1, pad, Screen:getWidth(), Screen:getHeight())
+                if rect then
+                    Screen:refreshFast(rect.x, rect.y, rect.w, rect.h)
+                end
+            end
+            if self.eraser_ring_enabled and self._eraser_ring_state then
+                EraserRing.moveTo(self._eraser_ring_state, x, y, self.tool_settings[TOOL_ERASER].width, true)
+            end
         end
     else
         -- Also allow erasing native KOReader text highlights on first contact
@@ -1145,24 +1495,47 @@ function KOPencil:eraseAtPoint(x, y, first_touch)
     end
     local rpad = max(28, (self.tool_settings[TOOL_ERASER].width or 20) + 12)
     self._erase_dirty_bounds = Geo.mergeBounds(self._erase_dirty_bounds, {
-        x0 = x - rpad, y0 = y - rpad, x1 = x + rpad, y1 = y + rpad,
+        x0 = min(px, x) - rpad, y0 = min(py, y) - rpad,
+        x1 = max(px, x) + rpad, y1 = max(py, y) + rpad,
     })
 end
 
 function KOPencil:endEraseSession()
     self._live_session_role = nil
+    self._last_erase_paint_ts = nil
     if self._eraser_ring_state then
         EraserRing.hide(self._eraser_ring_state, false)
     end
-    if self._erasing_deleted and #self._erasing_deleted > 0 then
+    -- Re-anchor surviving freehand-erased pieces ONCE on pen lift (fast & reflow-safe!)
+    if self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging) then
+        for _, st in ipairs(self.strokes or {}) do
+            if st and st._needs_reanchor then
+                st._needs_reanchor = nil
+                st.anchor = ReflowAnchor.capture(self.ui, st, nil)
+                st._reflow_key = nil
+                st._reflow_resolved = nil
+            end
+        end
+    end
+    if self._erasing_replaced_old and (#self._erasing_replaced_old > 0 or (self._erasing_replaced_new and #self._erasing_replaced_new > 0)) then
+        self._store:recordReplace(self._erasing_replaced_old, self._erasing_replaced_new)
+        self._groups:rebuildFromStrokes(self.strokes)
+        self:scheduleDeferredSave()
+    elseif self._erasing_deleted and #self._erasing_deleted > 0 then
         self._store:recordDeletion(self._erasing_deleted)
         self._groups:rebuildFromStrokes(self.strokes)
         self:scheduleDeferredSave()
     end
     self._erasing_deleted = nil
-    -- Crisp regional UI refresh ONLY on the erased/ring area (instant, zero ghosting, zero full-screen lag!)
+    self._erasing_replaced_old = nil
+    self._erasing_replaced_new = nil
+    self._erasing_created_set = nil
+    -- Repaint & crisp regional UI refresh ONLY on the erased/ring area
     local eb = self._erase_dirty_bounds
     self._erase_dirty_bounds = nil
+    if self.view and Screen and Screen.bb then
+        self.view:paintTo(Screen.bb, 0, 0)
+    end
     local rect = eb and Geo.clampRect(eb.x0, eb.y0, eb.x1, eb.y1, 4, Screen:getWidth(), Screen:getHeight())
     if rect and Screen then
         Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
@@ -1173,6 +1546,8 @@ end
 
 function KOPencil:undoLastStroke()
     if not self._store:popUndo() then return end
+    self.undo_stack = self._store.history
+    self.redo_stack = self._store.redo_history
     self._groups:rebuildFromStrokes(self.strokes)
     if self.view and Screen and Screen.bb then
         self.view:paintTo(Screen.bb, 0, 0)
@@ -1184,6 +1559,138 @@ function KOPencil:undoLastStroke()
         UIManager:setDirty("all", "ui")
     end
     self:scheduleDeferredSave()
+end
+
+function KOPencil:redoLastStroke()
+    if not Features.isEnabled("redo") then return end
+    if not self._store:popRedo() then return end
+    self.undo_stack = self._store.history
+    self.redo_stack = self._store.redo_history
+    self._groups:rebuildFromStrokes(self.strokes)
+    if self.view and Screen and Screen.bb then
+        self.view:paintTo(Screen.bb, 0, 0)
+        if self._toolbar_widget and self._toolbar_widget.paintTo then
+            self._toolbar_widget:paintTo(Screen.bb, 0, 0)
+        end
+        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
+    else
+        UIManager:setDirty("all", "ui")
+    end
+    self:scheduleDeferredSave()
+end
+
+-- Normalize confirmation keywords across ASCII, Turkish, German, and Russian uppercase forms.
+local function normalizeConfirmKeyword(s)
+    if type(s) ~= "string" then return "" end
+    local trimmed = s:match("^%s*(.-)%s*$") or ""
+    -- Map common non-ASCII uppercase letters to lowercase via UTF-8 byte escapes:
+    -- Turkish dotted I (U+0130), dotless i (U+0131), German O-umlaut (U+00D6),
+    -- Cyrillic U, D, A, L, I, T, soft-sign (U+0423..U+042C)
+    trimmed = trimmed:gsub("\196\176", "i")
+    trimmed = trimmed:gsub("\196\177", "i")
+    trimmed = trimmed:gsub("\195\150", "\195\182")
+    trimmed = trimmed:gsub("\208\163", "\209\131")
+    trimmed = trimmed:gsub("\208\148", "\208\180")
+    trimmed = trimmed:gsub("\208\144", "\208\176")
+    trimmed = trimmed:gsub("\208\155", "\208\187")
+    trimmed = trimmed:gsub("\208\152", "\208\184")
+    trimmed = trimmed:gsub("\208\162", "\209\130")
+    trimmed = trimmed:gsub("\208\172", "\209\140")
+    -- Locale-independent ASCII A-Z lowercase so multi-byte UTF-8 sequences are never corrupted.
+    return (trimmed:gsub("[A-Z]", function(c)
+        return string.char(c:byte() + 32)
+    end))
+end
+
+function KOPencil:hasCurrentPageStrokes()
+    local page = self:getCurrentPage()
+    local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
+    local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
+    for i = 1, #self.strokes do
+        local st = self.strokes[i]
+        if st then
+            if use_reflow and st.anchor then
+                if ReflowAnchor.isStrokeOnPage(self.ui, st, page, layout_key) then
+                    return true
+                end
+            elseif st.page == page then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function KOPencil:confirmClearCurrentPageStrokes()
+    if not self:hasCurrentPageStrokes() then
+        UIManager:show(InfoMessage:new{
+            text = _("No drawings on this page."),
+            timeout = 1.5,
+        })
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = _("Clear all drawings on this page?"),
+        ok_text = _("Yes"),
+        cancel_text = _("No"),
+        ok_callback = function()
+            self:clearCurrentPageStrokes()
+        end,
+    })
+end
+
+function KOPencil:confirmClearAllDocumentStrokes()
+    if #self.strokes == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No drawings in this book."),
+            timeout = 1.5,
+        })
+        return
+    end
+    local keyword = _("DELETE")
+    local expected = normalizeConfirmKeyword(keyword)
+    local dlg
+    dlg = InputDialog:new{
+        title = _("Clear all drawings in book"),
+        description = string.format(
+            _("This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"),
+            keyword
+        ),
+        input = "",
+        input_hint = keyword,
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    callback = function()
+                        UIManager:close(dlg)
+                    end,
+                },
+                {
+                    text = _("Delete"),
+                    is_enter_default = true,
+                    callback = function()
+                        local entered = normalizeConfirmKeyword(dlg:getInputText())
+                        if entered ~= "" and (entered == expected or entered == "delete") then
+                            UIManager:close(dlg)
+                            self:clearAllDocumentStrokes()
+                            UIManager:show(InfoMessage:new{
+                                text = _("All drawings in this book have been deleted."),
+                                timeout = 1.8,
+                            })
+                        else
+                            UIManager:show(InfoMessage:new{
+                                text = string.format(_("Please type \"%s\" to confirm."), keyword),
+                                timeout = 2,
+                            })
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dlg)
+    dlg:onShowKeyboard()
 end
 
 function KOPencil:clearCurrentPageStrokes()
@@ -1258,7 +1765,7 @@ function KOPencil:scheduleColorFlush()
             Screen:refreshUI(rect.x, rect.y, rect.w, rect.h)
         end
     end
-    UIManager:scheduleIn(0.35, self._delayed_refresh_fn)
+    UIManager:scheduleIn(0.50, self._delayed_refresh_fn)
 end
 
 function KOPencil:scheduleDelayedRefresh(mode)
@@ -1318,6 +1825,10 @@ end
 
 function KOPencil:paintTo(bb, _x, _y)
     if self._capturing then return end
+    if self.drawings_hidden then
+        self:paintQuickTriggerIcon(bb)
+        return
+    end
     local page = self:getCurrentPage()
     local use_reflow = (self.smart_epub_reflow and self.ui and (self.ui.rolling or self.ui.paging))
     local layout_key = use_reflow and ReflowAnchor.getLayoutKey(self.ui) or nil
@@ -1337,7 +1848,7 @@ function KOPencil:paintTo(bb, _x, _y)
                 end
             end
         end
-        if self.ui.rolling and #reflow_list > 1 then
+        if self.ui.rolling and #reflow_list >= 2 then
             pcall(ReflowAnchor.harmonize, reflow_list)
         end
         for i = 1, #reflow_list do
@@ -1363,6 +1874,10 @@ function KOPencil:paintTo(bb, _x, _y)
 
     if self._live_stroke and self._live_stroke.page == page then
         self:renderStroke(bb, self._live_stroke)
+    end
+
+    if self._lasso and self._lasso:hasSelection() then
+        self._lasso:paintTo(bb)
     end
 
     self:paintQuickTriggerIcon(bb)
@@ -1392,19 +1907,20 @@ function KOPencil:isPointInQuickTrigger(x, y)
 end
 
 function KOPencil:refreshQuickTrigger()
-    self._quick_trigger_key = nil
-    if self._quick_trigger_widget and self._quick_trigger_widget.free then
-        self._quick_trigger_widget:free()
-    end
-    if self._quick_trigger_badge and self._quick_trigger_badge.free then
-        self._quick_trigger_badge:free()
-    end
-    self._quick_trigger_widget = nil
-    self._quick_trigger_badge = nil
     if not self:isEnabled() or not self.quick_trigger_enabled then
+        self._quick_trigger_key = nil
+        if self._quick_trigger_widget and self._quick_trigger_widget.free then
+            self._quick_trigger_widget:free()
+        end
+        if self._quick_trigger_badge and self._quick_trigger_badge.free then
+            self._quick_trigger_badge:free()
+        end
+        self._quick_trigger_widget = nil
+        self._quick_trigger_badge = nil
         if self.view then UIManager:setDirty(self.view, "ui") end
         return
     end
+    if self.toolbar_position and self.toolbar_position ~= "popup" then return end
     local r = self:getQuickTriggerRect()
     if r and Screen and Screen.bb then
         self:paintQuickTriggerIcon(Screen.bb)
@@ -1414,7 +1930,18 @@ function KOPencil:refreshQuickTrigger()
     end
 end
 
+function KOPencil:ensureQuickTriggerVisible()
+    if not (self:isEnabled() and self.quick_trigger_enabled) then return end
+    if self.toolbar_position and self.toolbar_position ~= "popup" then return end
+    local r = self:getQuickTriggerRect()
+    if r and Screen and Screen.bb then
+        self:paintQuickTriggerIcon(Screen.bb)
+        Screen:refreshUI(r.x, r.y, r.w, r.h)
+    end
+end
+
 function KOPencil:paintQuickTriggerIcon(bb)
+    if self._exporting_hide_ui then return end
     if not (self:isEnabled() and self.quick_trigger_enabled) then return end
     if self.toolbar_position and self.toolbar_position ~= "popup" then return end
     local r = self:getQuickTriggerRect()
@@ -1424,6 +1951,7 @@ function KOPencil:paintQuickTriggerIcon(bb)
         [TOOL_HIGHLIGHTER] = "marker.svg",
         [TOOL_ACCENT]      = "highlighter.svg",
         [TOOL_ERASER]      = "eraser.svg",
+        [TOOL_LASSO]       = "lasso.svg",
     }
     local t = self.current_tool or TOOL_PEN
     local ts = self.tool_settings[t] or self.tool_settings[TOOL_PEN]
@@ -1436,13 +1964,22 @@ function KOPencil:paintQuickTriggerIcon(bb)
         badge_txt = self.pen_straight_line and "━" or "T"
     elseif t == TOOL_HIGHLIGHTER or t == TOOL_ACCENT then
         badge_txt = self.highlighter_straight_line and "━" or "/"
+    elseif t == TOOL_ERASER and Features.isEnabled("smart_eraser_modes") then
+        badge_txt = (self.eraser_mode == "partial") and "○" or "━"
     end
-    local key = string.format("%s_%d_%d_%d_%s_%d", t, ar or 0, ag or 0, ab or 0, tostring(badge_txt or ""), r.w)
+    local is_night = (Screen and Screen.night_mode) and 1 or 0
+    local key = string.format("%s_%d_%d_%d_%s_%d_%d", t, ar or 0, ag or 0, ab or 0, tostring(badge_txt or ""), r.w, is_night)
     if self._quick_trigger_key ~= key or not self._quick_trigger_widget then
         self._quick_trigger_key = key
         local icon_sz = max(13, floor(r.w * 0.52))
-        local icon_path = PLUGIN_DIR .. "/icons/" .. (icon_map[t] or "pencil.svg")
-        local inner = ImageWidget:new{ file = icon_path, width = icon_sz, height = icon_sz, scale_factor = 0, alpha = true }
+        local base_icon = icon_map[t] or "pencil.svg"
+        if is_night == 1 then
+            local n_icon = base_icon:gsub("%.svg$", "_night.svg")
+            local nf = io.open(PLUGIN_DIR .. "/icons/" .. n_icon, "r")
+            if nf then nf:close(); base_icon = n_icon end
+        end
+        local icon_path = PLUGIN_DIR .. "/icons/" .. base_icon
+        local inner = ImageWidget:new{ file = icon_path, width = icon_sz, height = icon_sz, scale_factor = 0, alpha = true, is_icon = true }
         self._quick_trigger_widget = FrameContainer:new{
             width = r.w, height = r.h,
             bordersize = 2,
@@ -1506,6 +2043,10 @@ function KOPencil:onQuickZoneHold(ges)
             self:saveSettings()
             self:refreshQuickTrigger()
             return true
+        elseif self.current_tool == TOOL_ERASER and Features.isEnabled("smart_eraser_modes") then
+            self:setEraserMode((self.eraser_mode == "partial") and "stroke" or "partial")
+            self:refreshQuickTrigger()
+            return true
         end
     end
     return false
@@ -1528,7 +2069,17 @@ function KOPencil:showSettingsDialog(initial_tab)
 end
 
 function KOPencil:openKOReaderPencilMenu()
-    self:showSettingsDialog()
+    local menu = self.ui and self.ui.menu
+    if not menu then return end
+    menu:onShowMenu()
+    local main_menu = menu.menu_container and menu.menu_container[1]
+    if main_menu and type(main_menu.onMenuSelect) == "function" then
+        local items = {}
+        self:addToMainMenu(items)
+        if items.kopencil then
+            main_menu:onMenuSelect(items.kopencil)
+        end
+    end
 end
 
 function KOPencil:checkForUpdates()
@@ -1559,6 +2110,22 @@ function KOPencil:exportRangePDF()
     return PdfExport.promptAndExportRangePDF(self.ui, self, _)
 end
 
+function KOPencil:exportAnnotatedPagesPDF()
+    return PdfExport.exportAnnotatedPagesPDF(self.ui, self, _)
+end
+
+function KOPencil:showAnnotatedPages()
+    if Features.isEnabled("annotated_pages_browser") then
+        PageBrowser.show(self, _)
+    end
+end
+
+function KOPencil:showColorLabels()
+    if Features.isEnabled("color_labels") then
+        ColorLabels.showManager(self, _)
+    end
+end
+
 function KOPencil:exportWholeBookPDF()
     return PdfExport.exportWholeBookPDF(self.ui, self, _)
 end
@@ -1574,12 +2141,31 @@ function KOPencil:addToMainMenu(menu_items)
                 callback = function() self:setEnabled(not self:isEnabled()) end,
             },
             {
+                text = _("Hide drawings temporarily"),
+                enabled_func = function() return Features.isEnabled("hide_drawings") end,
+                checked_func = function() return self.drawings_hidden == true end,
+                ios_toggle = true,
+                keep_menu_open = true,
+                callback = function() self:toggleDrawingsVisibility() end,
+            },
+            {
+                text = _("Annotated Pages"),
+                enabled_func = function() return Features.isEnabled("annotated_pages_browser") end,
+                callback = function()
+                    UIManager:nextTick(function() self:showAnnotatedPages() end)
+                end,
+            },
+            {
                 text = _("Clear drawings on this page"),
-                callback = function() self:clearCurrentPageStrokes() end,
+                callback = function()
+                    UIManager:nextTick(function() self:confirmClearCurrentPageStrokes() end)
+                end,
             },
             {
                 text = _("Clear all drawings in book"),
-                callback = function() self:clearAllDocumentStrokes() end,
+                callback = function()
+                    UIManager:nextTick(function() self:confirmClearAllDocumentStrokes() end)
+                end,
             },
             {
                 text = _("Export"),
@@ -1587,6 +2173,7 @@ function KOPencil:addToMainMenu(menu_items)
                     { text = _("Export current page (PNG)"), callback = function() self:exportCurrentPagePNG() end },
                     { text = _("Export all annotated pages (PNG)"), callback = function() self:exportAllAnnotatedPagesPNG() end },
                     { text = _("Export current page (PDF)"), callback = function() self:exportCurrentPagePDF() end },
+                    { text = _("Export annotated pages only (PDF)"), callback = function() self:exportAnnotatedPagesPDF() end },
                     { text = _("Export whole book (PDF)"), callback = function() self:exportWholeBookPDF() end },
                 },
             },
@@ -1605,8 +2192,65 @@ function KOPencil:addToMainMenu(menu_items)
             },
             {
                 text = _("Advanced Settings"),
+                separator = true,
                 callback = function()
                     UIManager:nextTick(function() self:showSettingsDialog() end)
+                end,
+            },
+            {
+                text = _("EPUB tracking report"),
+                checked_func = function() return self.reflow_debug_report == true end,
+                ios_toggle = true,
+                keep_menu_open = true,
+                callback = function()
+                    self:setReflowDebugReport(not (self.reflow_debug_report == true))
+                end,
+            },
+            {
+                text = _("Stylus signal report"),
+                checked_func = function() return self.input_debug_mode == true end,
+                ios_toggle = true,
+                keep_menu_open = true,
+                separator = true,
+                callback = function()
+                    self:setInputDebugMode(not (self.input_debug_mode == true))
+                end,
+            },
+            {
+                text = _("Updates & About"),
+                sub_item_table_func = function()
+                    return {
+                        {
+                            text = _("Check for Updates"),
+                            callback = function()
+                                UIManager:nextTick(function() self:checkForUpdates(false) end)
+                            end,
+                        },
+                        {
+                            text = _("Automatic update check"),
+                            checked_func = function() return self.auto_update_check == true end,
+                            ios_toggle = true,
+                            keep_menu_open = true,
+                            callback = function()
+                                self.auto_update_check = not (self.auto_update_check == true)
+                                self:saveSettings()
+                            end,
+                        },
+                        {
+                            text = _("About"),
+                            callback = function()
+                                local ver = self:getVersion() or "1.02"
+                                UIManager:show(InfoMessage:new{
+                                    text = string.format(
+                                        "KOPencil v%s\n%s: yanllsama\nGitHub: github.com/yanllsama/kopencil.koplugin\n\n%s",
+                                        tostring(ver),
+                                        _("Author"),
+                                        _("Smart EPUB & PDF stylus annotation plugin for KOReader.")
+                                    ),
+                                })
+                            end,
+                        },
+                    }
                 end,
             },
         },

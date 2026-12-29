@@ -324,6 +324,21 @@ function PenEngine.drawSegment(bb, x1, y1, x2, y2, width, color, style, taper_mu
     end
 end
 
+-- Normalize raw hardware stylus pressure (Kobo Libra Colour verified range: 464..2800)
+-- into a clearly visible, expressive width multiplier (0.40x light touch .. 2.40x firm press).
+function PenEngine.pressureScale(pressure)
+    if type(pressure) ~= "number" or pressure <= 0 then return 1.0 end
+    local norm
+    if pressure <= 1.0 then
+        norm = pressure
+    elseif pressure <= 255 then
+        norm = pressure / 255
+    else
+        norm = max(0, min(1.0, (pressure - 460) / 1850))
+    end
+    return 0.40 + 2.00 * max(0, min(1.0, norm))
+end
+
 --- Render a complete point array in the chosen pen style (with smooth end tapers for ballpoint/fountain).
 function PenEngine.renderPoints(bb, pts, width, color, style)
     if not (bb and pts and #pts >= 1) then return end
@@ -331,7 +346,8 @@ function PenEngine.renderPoints(bb, pts, width, color, style)
     local chromatic = isChromaticColor(color)
     local n = #pts
     if n == 1 then
-        PenEngine.drawSegment(bb, pts[1].x, pts[1].y, pts[1].x, pts[1].y, width, color, st, 1.0, chromatic)
+        local pm = pts[1].p and PenEngine.pressureScale(pts[1].p) or 1.0
+        PenEngine.drawSegment(bb, pts[1].x, pts[1].y, pts[1].x, pts[1].y, width, color, st, pm, chromatic)
         return
     end
     local use_taper = (st == PenEngine.STYLE_BALLPOINT or st == PenEngine.STYLE_FOUNTAIN)
@@ -344,6 +360,9 @@ function PenEngine.renderPoints(bb, pts, width, color, style)
             elseif i >= n - taper_len then
                 mult = 0.45 + 0.55 * ((n - i + 1) / (taper_len + 1))
             end
+        end
+        if pts[i].p then
+            mult = mult * PenEngine.pressureScale(pts[i].p)
         end
         PenEngine.drawSegment(bb, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, width, color, st, mult, chromatic)
     end

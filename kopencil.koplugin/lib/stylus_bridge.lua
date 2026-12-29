@@ -44,6 +44,9 @@ function StylusBridge.new(owner)
         native_registered = false,
         runtime_hooked = false,
         native_seen = false,
+        _native_cb = nil,
+        _last_pressure = nil,
+        _orig_touch_for_pressure = nil,
         orig_handle_touch = nil,
         active_slots = {},
         key_eraser_down = false,
@@ -69,7 +72,9 @@ function StylusBridge:toScreenXY(raw_x, raw_y)
     if Device.isAndroid and Device:isAndroid() then
         return floor((raw_x or 0) + 0.5), floor((raw_y or 0) + 0.5)
     end
-    local orient = Screen.getRotationMode and Screen:getRotationMode() or 0
+    local orient = (Screen.getTouchRotation and Screen:getTouchRotation())
+        or (Screen.getRotationMode and Screen:getRotationMode())
+        or 0
     return Geo.mapDigitizerToScreen(raw_x, raw_y, orient, Screen:getWidth(), Screen:getHeight())
 end
 
@@ -79,6 +84,10 @@ function StylusBridge:classifySlot(slot)
     local tool = slot.tool
     if tool == TOOL_SLOT_NIB or tool == TOOL_SLOT_ERASER or tool == TOOL_SLOT_SIDE_BTN then
         return tool
+    end
+    local Input = Device.input
+    if Input and Input.pen_slot ~= nil and sid == Input.pen_slot then
+        return TOOL_SLOT_NIB
     end
     return self.active_slots[sid]
 end
@@ -169,6 +178,11 @@ function StylusBridge:dispatchSlot(slot)
     -- and capture corner quick-access icon taps directly for reliable stylus response!
     if not owner:isStylusSessionActive() then
         if not is_down then
+            -- Dominate stylus hover frames (id == -1) when no overlay is active
+            -- so Elan/Kobo hover packets never pollute KOReader's GestureDetector.
+            if not owner:isOverlayActive(sx, sy) then
+                return true
+            end
             return false
         end
         if owner:isOverlayActive(sx, sy) then
@@ -185,7 +199,14 @@ function StylusBridge:dispatchSlot(slot)
             sid, tostring(slot.id), slot_tool, role, sx, sy))
     end
 
-    return owner:processStylusSample(is_down, sx, sy, role)
+    local p_val = slot.pressure
+    if (p_val == nil or p_val == 0) and is_down then
+        p_val = self._last_pressure
+    elseif not is_down then
+        self._last_pressure = nil
+    end
+
+    return owner:processStylusSample(is_down, sx, sy, role, p_val)
 end
 
 function StylusBridge:attach()
@@ -207,12 +228,37 @@ function StylusBridge:attach()
 
     -- Path 1: Native KOReader 2026.07+ stylus callback
     if type(Input.registerStylusCallback) == "function" then
-        Input:registerStylusCallback(function(_inp, slot)
+        if Input.stylus_callback and Input.stylus_callback ~= self._native_cb then
+            logger.warn("KOPencil: overriding an existing stylus_callback (another stylus plugin may be active)")
+        end
+        self._native_cb = function(_inp, slot)
             bridge.native_seen = true
             return bridge:dispatchSlot(slot)
-        end)
+        end
+        Input:registerStylusCallback(self._native_cb)
         self.native_registered = true
         self.active = true
+        -- Lightweight pressure tap via KOReader's official EventAdjustHook (never bypassed
+        -- by inhibitInput) plus handleTouchEv fallback. Captures ABS_MT_PRESSURE (58) / ABS_PRESSURE (24).
+        if type(Input.registerEventAdjustHook) == "function" and not self._pressure_hook_registered then
+            local p_code = Input.pressure_event or 58
+            self._pressure_hook_registered = true
+            Input:registerEventAdjustHook(function(_inp, ev)
+                if ev and ev.type == 3 and (ev.code == p_code or ev.code == 58 or ev.code == 24) then
+                    bridge._last_pressure = tonumber(ev.value)
+                end
+            end)
+        elseif type(Input.handleTouchEv) == "function" and not self._orig_touch_for_pressure then
+            local p_code = Input.pressure_event or 58
+            self._orig_touch_for_pressure = Input.handleTouchEv
+            local orig_p = self._orig_touch_for_pressure
+            Input.handleTouchEv = function(inp, ev)
+                if ev and ev.type == 3 and (ev.code == p_code or ev.code == 58 or ev.code == 24) then
+                    bridge._last_pressure = tonumber(ev.value)
+                end
+                return orig_p(inp, ev)
+            end
+        end
         logger.info("KOPencil: attached native stylus callback")
         if not is_android then
             return true
@@ -253,18 +299,40 @@ function StylusBridge:attach()
     return self.active
 end
 
+function StylusBridge:ensureAttached()
+    local Input = Device.input
+    if not Input then return false end
+    if not self.active then
+        return self:attach()
+    end
+    if self.native_registered and type(Input.registerStylusCallback) == "function"
+            and self._native_cb and Input.stylus_callback ~= self._native_cb then
+        logger.warn("KOPencil: stylus_callback was overwritten; re-attaching")
+        Input:registerStylusCallback(self._native_cb)
+    end
+    return true
+end
+
 function StylusBridge:detach()
     if not self.active then return end
     local Input = Device.input
+    if self._orig_touch_for_pressure and Input then
+        Input.handleTouchEv = self._orig_touch_for_pressure
+        self._orig_touch_for_pressure = nil
+    end
+    self._last_pressure = nil
     if self.runtime_hooked and Input and self.orig_handle_touch then
         Input.handleTouchEv = self.orig_handle_touch
         self.orig_handle_touch = nil
         self.runtime_hooked = false
     end
     if self.native_registered and Input and type(Input.unregisterStylusCallback) == "function" then
-        pcall(Input.unregisterStylusCallback, Input)
+        if not self._native_cb or Input.stylus_callback == self._native_cb then
+            pcall(Input.unregisterStylusCallback, Input)
+        end
         self.native_registered = false
     end
+    self._native_cb = nil
     self.active = false
     self.native_seen = false
     self:resetButtons()

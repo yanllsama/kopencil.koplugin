@@ -466,3 +466,207 @@ msgstr "Relatório de sinal da caneta"
 
 msgid "Log touch & stylus signals to kopencil_input_report.txt."
 msgstr "Registra sinais de toque e caneta em kopencil_input_report.txt."
+
+msgid "Clear all drawings in book"
+msgstr "Limpar todos os desenhos do livro"
+
+msgid "Clear drawings on this page"
+msgstr "Limpar desenhos desta página"
+
+msgid "Clear preview cache"
+msgstr "Limpar cache de visualização"
+
+msgid "Enter page range (1-%d).\nExample: %d-%d"
+msgstr "Digite o intervalo de páginas (1-%d).\nExemplo: %d-%d"
+
+msgid "Enter screen page range (1-%d).\nExample: %d-%d\nNote: In EPUB, screen pages depend on your current font size."
+msgstr "Digite o intervalo de páginas de tela (1-%d).\nExemplo: %d-%d\nNota: Em EPUB, as páginas dependem do tamanho de fonte atual."
+
+msgid "Export failed: %s"
+msgstr "Falha ao exportar: %s"
+
+msgid "Exported %d pages to PDF:\n%s"
+msgstr "%d páginas exportadas para PDF:\n%s"
+
+msgid "Exporting %d pages to PDF..."
+msgstr "Exportando %d páginas para PDF..."
+
+msgid "Exporting all %d pages to PDF...\nPlease wait."
+msgstr "Exportando todas as %d páginas para PDF...\nAguarde."
+
+msgid "KOPencil: Advanced settings"
+msgstr "KOPencil: Configurações avançadas"
+
+msgid "KOPencil: Open toolbar"
+msgstr "KOPencil: Abrir barra de ferramentas"
+
+msgid "KOPencil: Toggle drawing"
+msgstr "KOPencil: Alternar desenho"
+
+msgid "PDF exported:\n%s"
+msgstr "PDF exportado:\n%s"
+
+msgid "Preview cache cleared."
+msgstr "Cache de visualização limpo."
+
+msgid "Smart EPUB stylus annotation where ink and drawings follow text as font size changes, plus PDF tracking, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export. Developed by yanllsama."
+msgstr "Anotação inteligente em EPUB com caneta que acompanha o texto ao mudar o tamanho da fonte, rastreamento PDF, 6 motores de caneta, estojo personalizado, espectro de cores e exportação PDF/PNG. Desenvolvido por yanllsama."
+
+msgid "This page has notes drawn in a different layout or rotation."
+msgstr "Esta página possui notas desenhadas em outro layout ou rotação."
+
+msgid "Updates & About"
+msgstr "Atualizações e Sobre"
+
+msgid "Add color label"
+msgstr "Adicionar rótulo de cor"
+
+msgid "Annotated Pages"
+msgstr "Páginas anotadas"
+
+msgid "Clear"
+msgstr "Limpar"
+
+msgid "Color Label"
+msgstr "Rótulo de cor"
+
+msgid "Color Labels"
+msgstr "Rótulos de cor"
+
+msgid "Delete Selected"
+msgstr "Excluir selecionados"
+
+msgid "Deselect"
+msgstr "Desmarcar"
+
+msgid "Draw a loop around strokes to select, drag to move, recolor or delete."
+msgstr "Desenhe um contorno ao redor dos traços para selecionar, mover, recolorir ou excluir."
+
+msgid "ERASER MODE"
+msgstr "MODO BORRACHA"
+
+msgid "Export annotated pages only (PDF)"
+msgstr "Exportar apenas páginas anotadas (PDF)"
+
+msgid "Hide drawings temporarily"
+msgstr "Ocultar desenhos temporariamente"
+
+msgid "Highlighter"
+msgstr "Marca-texto"
+
+msgid "KOPencil: Hide/Show drawings"
+msgstr "KOPencil: Ocultar/mostrar desenhos"
+
+msgid "KOPencil: Next annotated page"
+msgstr "KOPencil: Próxima página anotada"
+
+msgid "KOPencil: Previous annotated page"
+msgstr "KOPencil: Página anotada anterior"
+
+msgid "Label"
+msgstr "Rótulo"
+
+msgid "Lasso"
+msgstr "Laço"
+
+msgid "Modulate pen stroke thickness using hardware pen pressure."
+msgstr "Ajusta a espessura do traço conforme a pressão da caneta."
+
+msgid "Move (Drag)"
+msgstr "Mover (Arrastar)"
+
+msgid "No annotated pages in this book."
+msgstr "Nenhuma página anotada neste livro."
+
+msgid "Nothing to redo."
+msgstr "Nada para refazer."
+
+msgid "Page"
+msgstr "Página"
+
+msgid "Partial"
+msgstr "Parcial"
+
+msgid "Pause at stroke end to snap lines, arrows, brackets, boxes & circles."
+msgstr "Pause no fim do traço para linhas, setas, chaves, caixas e círculos."
+
+msgid "Quickly zigzag over ink to erase without switching tools."
+msgstr "Rabiscar rapidamente sobre a tinta para apagar sem trocar de ferramenta."
+
+msgid "STAMPS"
+msgstr "CARIMBOS"
+
+msgid "Save"
+msgstr "Salvar"
+
+msgid "Scribble to erase"
+msgstr "Rabiscar para apagar"
+
+msgid "Selected %d stroke(s) — drag inside box to move"
+msgstr "%d traço(s) selecionado(s) — arraste dentro da caixa para mover"
+
+msgid "Stamps"
+msgstr "Carimbos"
+
+msgid "Stylus pressure sensitivity"
+msgstr "Sensibilidade à pressão da caneta"
+
+msgid "Tap anywhere on the page with your stylus to place a stamp."
+msgstr "Toque em qualquer lugar da página com a caneta para carimbar."
+
+msgid "Whole"
+msgstr "Inteiro"
+
+msgid "e.g. Important, Quote, Research"
+msgstr "ex. Importante, Citação, Pesquisa"
+
+msgid "strokes"
+msgstr "traços"
+
+msgid "Auto reading stamps"
+msgstr "Carimbos de leitura automáticos"
+
+msgid "Pause after drawing checkmark, star or question mark to snap cleanly."
+msgstr "Pause após desenhar visto, estrela ou ponto de interrogação."
+
+msgid "Freehand eraser"
+msgstr "Borracha livre"
+
+msgid "Area eraser"
+msgstr "Borracha de área"
+
+msgid "Drag a rectangle over drawings or objects to select, move, recolor or delete."
+msgstr "Arraste um retângulo sobre desenhos ou objetos para selecionar, mover, recolorir ou excluir."
+
+msgid "Freehand"
+msgstr "Mão livre"
+
+msgid "Rectangle"
+msgstr "Retângulo"
+
+msgid "SELECTION MODE"
+msgstr "MODO DE SELEÇÃO"
+
+msgid "Stroke eraser"
+msgstr "Borracha de traço"
+
+msgid "No drawings on this page."
+msgstr "Não há desenhos nesta página."
+
+msgid "Clear all drawings on this page?"
+msgstr "Apagar todos os desenhos desta página?"
+
+msgid "No drawings in this book."
+msgstr "Não há desenhos neste livro."
+
+msgid "DELETE"
+msgstr "APAGAR"
+
+msgid "This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"
+msgstr "Isso apagará permanentemente todos os desenhos deste livro.\nDigite \"%s\" para confirmar:"
+
+msgid "All drawings in this book have been deleted."
+msgstr "Todos os desenhos deste livro foram apagados."
+
+msgid "Please type \"%s\" to confirm."
+msgstr "Por favor, digite \"%s\" para confirmar."

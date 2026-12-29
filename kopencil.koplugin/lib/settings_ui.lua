@@ -514,23 +514,6 @@ function SettingsUI.show(plugin, tr, initial_tab)
             }))
             table.insert(body_target, makeSep())
 
-            -- 0b. Modern Design (left-rail sidebar tabs) toggle
-            table.insert(body_target, ToggleSwitch.buildRow({
-                width = inner_w,
-                accent_color = theme.accent,
-                title = _("Modern design"),
-                subtitle = _("Use the side-tabbed floating panel layout."),
-                checked = plugin.modern_ui_enabled,
-                callback = function(v)
-                    plugin.modern_ui_enabled = v
-                    plugin:saveSettings()
-                    if plugin._toolbar_widget and not plugin._toolbar_widget.is_docked_strip then
-                        plugin:showToolbarPanel()
-                    end
-                end,
-            }))
-            table.insert(body_target, makeSep())
-
             -- 1. Toolbar position dropdown (Popup / Right / Left / Top)
             local positions = {
                 { id = "popup", label = _("Popup") },
@@ -694,27 +677,29 @@ function SettingsUI.show(plugin, tr, initial_tab)
                     end,
                 },
                 {
-                    title = _("EPUB tracking report"),
-                    subtitle = _("Log font-change tracking to kopencil_reflow_report.txt."),
-                    checked = plugin.reflow_debug_report,
-                    callback = function(v)
-                        plugin:setReflowDebugReport(v)
-                    end,
-                },
-                {
-                    title = _("Stylus signal report"),
-                    subtitle = _("Log touch & stylus signals to kopencil_input_report.txt."),
-                    checked = plugin.input_debug_mode,
-                    callback = function(v)
-                        plugin:setInputDebugMode(v)
-                    end,
-                },
-                {
                     title = _("Hold to straighten"),
-                    subtitle = _("Pause at stroke end to snap lines, boxes & circles."),
+                    subtitle = _("Pause at stroke end to snap lines, arrows, brackets, boxes & circles."),
                     checked = plugin.hold_to_straighten,
                     callback = function(v)
                         plugin.hold_to_straighten = v
+                        plugin:saveSettings()
+                    end,
+                },
+                {
+                    title = _("Scribble to erase"),
+                    subtitle = _("Quickly zigzag over ink to erase without switching tools."),
+                    checked = plugin.scribble_erase_enabled == true,
+                    callback = function(v)
+                        plugin.scribble_erase_enabled = v
+                        plugin:saveSettings()
+                    end,
+                },
+                {
+                    title = _("Stylus pressure sensitivity"),
+                    subtitle = _("Modulate pen stroke thickness using hardware pen pressure."),
+                    checked = plugin.pressure_sensitivity == true,
+                    callback = function(v)
+                        plugin.pressure_sensitivity = v
                         plugin:saveSettings()
                     end,
                 },
@@ -861,6 +846,10 @@ function SettingsUI.show(plugin, tr, initial_tab)
                 runExport(function() plugin:exportRangePDF() end)
             end))
             table.insert(body_target, VerticalSpan:new{ width = sc(8) })
+            table.insert(body_target, makeExportCard(_("Export annotated pages only (PDF)"), "PDF ›", inner_w, false, function()
+                runExport(function() plugin:exportAnnotatedPagesPDF() end)
+            end))
+            table.insert(body_target, VerticalSpan:new{ width = sc(8) })
             table.insert(body_target, makeExportCard(_("Export whole book (PDF)"), "PDF ›", inner_w, false, function()
                 runExport(function() plugin:exportWholeBookPDF() end)
             end))
@@ -927,7 +916,7 @@ function SettingsUI.show(plugin, tr, initial_tab)
                 accent_color = theme.accent,
                 title = _("Automatic update check"),
                 subtitle = _("Check GitHub once a day when Wi-Fi is connected."),
-                checked = (plugin.auto_update_check ~= false),
+                checked = (plugin.auto_update_check == true),
                 callback = function(v)
                     plugin.auto_update_check = v
                     plugin:saveSettings()
@@ -969,24 +958,51 @@ function SettingsUI.show(plugin, tr, initial_tab)
         })
 
         table.insert(body, VerticalSpan:new{ width = sc(12) })
-        local footer = ButtonTable:new{
-            width = inner_w,
-            shrink_unneeded_width = false,
-            buttons = {
-                {
-                    {
-                        text = _("KOReader KOPencil Menu"),
-                        callback = function()
-                            UIManager:close(dialog)
-                            UIManager:nextTick(function() plugin:openKOReaderPencilMenu() end)
-                        end,
-                    },
-                    {
-                        text = _("Close"),
-                        callback = function() UIManager:close(dialog) end,
-                    },
+        local f_gap = sc(10)
+        local f_h = sc(40)
+        local left_w = math.floor((inner_w - f_gap) * 0.62)
+        local right_w = inner_w - f_gap - left_w
+        local f_face = Font:getFace("smallinfofont", 15)
+
+        local function makeFooterPill(label, w, primary, on_tap)
+            local bg = primary and theme.accent or SURFACE_BG
+            local fg = primary and theme.accent_fg or Blitbuffer.COLOR_BLACK
+            local bdr = primary and theme.accent_border or SOFT_BORDER
+            local fr = FrameContainer:new{
+                width = w, height = f_h,
+                bordersize = 1, color = bdr, background = bg,
+                radius = sc(12), padding = 0, margin = 0,
+                [1] = CenterContainer:new{
+                    dimen = Geom:new{ w = w - 2, h = f_h - 2 },
+                    [1] = TextWidget:new{ text = label, face = f_face, bold = true, fgcolor = fg, max_width = w - sc(14) },
                 },
-            },
+            }
+            local btn = InputContainer:new{
+                dimen = Geom:new{ w = w, h = f_h },
+                [1] = fr,
+            }
+            local orig_paint = fr.paintTo
+            fr.paintTo = function(self_fr, bb, x, y)
+                self_fr._hit_rect = Geom:new{ x = x, y = y, w = w, h = f_h }
+                return orig_paint(self_fr, bb, x, y)
+            end
+            btn.ges_events = {
+                Tap = { GestureRange:new{ ges = "tap", range = function() return fr._hit_rect or fr.dimen or btn.dimen end } },
+            }
+            function btn:onTap() on_tap(); return true end
+            return btn
+        end
+
+        local footer = HorizontalGroup:new{
+            align = "center",
+            makeFooterPill(_("KOReader KOPencil Menu"), left_w, false, function()
+                UIManager:close(dialog)
+                UIManager:nextTick(function() plugin:openKOReaderPencilMenu() end)
+            end),
+            HorizontalSpan:new{ width = f_gap },
+            makeFooterPill(_("Close"), right_w, true, function()
+                UIManager:close(dialog)
+            end),
         }
         table.insert(body, footer)
 

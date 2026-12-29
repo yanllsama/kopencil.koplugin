@@ -466,3 +466,207 @@ msgstr "Informe de señal del lápiz"
 
 msgid "Log touch & stylus signals to kopencil_input_report.txt."
 msgstr "Registra las señales táctiles y del lápiz en kopencil_input_report.txt."
+
+msgid "Clear all drawings in book"
+msgstr "Borrar todos los dibujos del libro"
+
+msgid "Clear drawings on this page"
+msgstr "Borrar los dibujos de esta página"
+
+msgid "Clear preview cache"
+msgstr "Limpiar caché de vista previa"
+
+msgid "Enter page range (1-%d).\nExample: %d-%d"
+msgstr "Introduce un rango de páginas (1-%d).\nEjemplo: %d-%d"
+
+msgid "Enter screen page range (1-%d).\nExample: %d-%d\nNote: In EPUB, screen pages depend on your current font size."
+msgstr "Introduce un rango de páginas de pantalla (1-%d).\nEjemplo: %d-%d\nNota: En EPUB, las páginas dependen del tamaño de fuente actual."
+
+msgid "Export failed: %s"
+msgstr "Error al exportar: %s"
+
+msgid "Exported %d pages to PDF:\n%s"
+msgstr "%d páginas exportadas a PDF:\n%s"
+
+msgid "Exporting %d pages to PDF..."
+msgstr "Exportando %d páginas a PDF..."
+
+msgid "Exporting all %d pages to PDF...\nPlease wait."
+msgstr "Exportando todas las %d páginas a PDF...\nPor favor, espera."
+
+msgid "KOPencil: Advanced settings"
+msgstr "KOPencil: Ajustes avanzados"
+
+msgid "KOPencil: Open toolbar"
+msgstr "KOPencil: Abrir barra de herramientas"
+
+msgid "KOPencil: Toggle drawing"
+msgstr "KOPencil: Activar/desactivar dibujo"
+
+msgid "PDF exported:\n%s"
+msgstr "PDF exportado:\n%s"
+
+msgid "Preview cache cleared."
+msgstr "Caché de vista previa limpiada."
+
+msgid "Smart EPUB stylus annotation where ink and drawings follow text as font size changes, plus PDF tracking, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export. Developed by yanllsama."
+msgstr "Anotación inteligente en EPUB con lápiz que sigue al texto al cambiar el tamaño de fuente, seguimiento PDF, 6 motores de lápiz, estuche personalizado, espectro de color y exportación PDF/PNG. Desarrollado por yanllsama."
+
+msgid "This page has notes drawn in a different layout or rotation."
+msgstr "Esta página tiene notas dibujadas en otro diseño o rotación."
+
+msgid "Updates & About"
+msgstr "Actualizaciones y Acerca de"
+
+msgid "Add color label"
+msgstr "Añadir etiqueta de color"
+
+msgid "Annotated Pages"
+msgstr "Páginas anotadas"
+
+msgid "Clear"
+msgstr "Borrar"
+
+msgid "Color Label"
+msgstr "Etiqueta de color"
+
+msgid "Color Labels"
+msgstr "Etiquetas de color"
+
+msgid "Delete Selected"
+msgstr "Eliminar selección"
+
+msgid "Deselect"
+msgstr "Deseleccionar"
+
+msgid "Draw a loop around strokes to select, drag to move, recolor or delete."
+msgstr "Rodea trazos para seleccionarlos, arrastrarlos, cambiar su color o eliminarlos."
+
+msgid "ERASER MODE"
+msgstr "MODO BORRADOR"
+
+msgid "Export annotated pages only (PDF)"
+msgstr "Exportar solo páginas anotadas (PDF)"
+
+msgid "Hide drawings temporarily"
+msgstr "Ocultar dibujos temporalmente"
+
+msgid "Highlighter"
+msgstr "Resaltador"
+
+msgid "KOPencil: Hide/Show drawings"
+msgstr "KOPencil: Ocultar/mostrar dibujos"
+
+msgid "KOPencil: Next annotated page"
+msgstr "KOPencil: Siguiente página anotada"
+
+msgid "KOPencil: Previous annotated page"
+msgstr "KOPencil: Página anotada anterior"
+
+msgid "Label"
+msgstr "Etiqueta"
+
+msgid "Lasso"
+msgstr "Lazo"
+
+msgid "Modulate pen stroke thickness using hardware pen pressure."
+msgstr "Ajusta el grosor del trazo según la presión del lápiz."
+
+msgid "Move (Drag)"
+msgstr "Mover (Arrastrar)"
+
+msgid "No annotated pages in this book."
+msgstr "No hay páginas anotadas en este libro."
+
+msgid "Nothing to redo."
+msgstr "Nada que rehacer."
+
+msgid "Page"
+msgstr "Página"
+
+msgid "Partial"
+msgstr "Parcial"
+
+msgid "Pause at stroke end to snap lines, arrows, brackets, boxes & circles."
+msgstr "Haz una pausa al final para líneas, flechas, llaves, cuadros y círculos."
+
+msgid "Quickly zigzag over ink to erase without switching tools."
+msgstr "Garabatea rápidamente sobre un trazo para borrarlo sin cambiar de herramienta."
+
+msgid "STAMPS"
+msgstr "SELLOS"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Scribble to erase"
+msgstr "Garabatear para borrar"
+
+msgid "Selected %d stroke(s) — drag inside box to move"
+msgstr "%d trazo(s) seleccionado(s) — arrastra dentro del cuadro para mover"
+
+msgid "Stamps"
+msgstr "Sellos"
+
+msgid "Stylus pressure sensitivity"
+msgstr "Sensibilidad a la presión del lápiz"
+
+msgid "Tap anywhere on the page with your stylus to place a stamp."
+msgstr "Toca cualquier punto de la página con el lápiz para poner un sello."
+
+msgid "Whole"
+msgstr "Entero"
+
+msgid "e.g. Important, Quote, Research"
+msgstr "ej. Importante, Cita, Investigar"
+
+msgid "strokes"
+msgstr "trazos"
+
+msgid "Auto reading stamps"
+msgstr "Sellos de lectura automáticos"
+
+msgid "Pause after drawing checkmark, star or question mark to snap cleanly."
+msgstr "Haz una pausa tras dibujar una marca, estrella o signo de interrogación."
+
+msgid "Freehand eraser"
+msgstr "Borrador libre"
+
+msgid "Area eraser"
+msgstr "Borrador de área"
+
+msgid "Drag a rectangle over drawings or objects to select, move, recolor or delete."
+msgstr "Arrastra un rectángulo sobre dibujos u objetos para seleccionar, mover, cambiar color o eliminar."
+
+msgid "Freehand"
+msgstr "Mano alzada"
+
+msgid "Rectangle"
+msgstr "Rectángulo"
+
+msgid "SELECTION MODE"
+msgstr "MODO DE SELECCIÓN"
+
+msgid "Stroke eraser"
+msgstr "Borrador de trazo"
+
+msgid "No drawings on this page."
+msgstr "No hay dibujos en esta página."
+
+msgid "Clear all drawings on this page?"
+msgstr "¿Borrar todos los dibujos de esta página?"
+
+msgid "No drawings in this book."
+msgstr "No hay dibujos en este libro."
+
+msgid "DELETE"
+msgstr "ELIMINAR"
+
+msgid "This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"
+msgstr "Esto eliminará permanentemente todos los dibujos de este libro.\nEscribe \"%s\" para confirmar:"
+
+msgid "All drawings in this book have been deleted."
+msgstr "Se han eliminado todos los dibujos de este libro."
+
+msgid "Please type \"%s\" to confirm."
+msgstr "Por favor escribe \"%s\" para confirmar."

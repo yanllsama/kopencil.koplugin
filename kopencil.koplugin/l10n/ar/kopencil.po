@@ -466,3 +466,207 @@ msgstr "تقرير إشارة القلم"
 
 msgid "Log touch & stylus signals to kopencil_input_report.txt."
 msgstr "تسجيل إشارات اللمس والقلم في kopencil_input_report.txt."
+
+msgid "Clear all drawings in book"
+msgstr "مسح جميع الرسومات في الكتاب"
+
+msgid "Clear drawings on this page"
+msgstr "مسح الرسومات في هذه الصفحة"
+
+msgid "Clear preview cache"
+msgstr "مسح ذاكرة المعاينة المؤقتة"
+
+msgid "Enter page range (1-%d).\nExample: %d-%d"
+msgstr "أدخل نطاق الصفحات (1-%d).\nمثال: %d-%d"
+
+msgid "Enter screen page range (1-%d).\nExample: %d-%d\nNote: In EPUB, screen pages depend on your current font size."
+msgstr "أدخل نطاق صفحات الشاشة (1-%d).\nمثال: %d-%d\nملاحظة: في EPUB تعتمد الصفحات على حجم الخط الحالي."
+
+msgid "Export failed: %s"
+msgstr "فشل التصدير: %s"
+
+msgid "Exported %d pages to PDF:\n%s"
+msgstr "تم تصدير %d صفحات إلى PDF:\n%s"
+
+msgid "Exporting %d pages to PDF..."
+msgstr "جارٍ تصدير %d صفحات إلى PDF..."
+
+msgid "Exporting all %d pages to PDF...\nPlease wait."
+msgstr "جارٍ تصدير جميع %d الصفحات إلى PDF...\nيرجى الانتظار."
+
+msgid "KOPencil: Advanced settings"
+msgstr "KOPencil: الإعدادات المتقدمة"
+
+msgid "KOPencil: Open toolbar"
+msgstr "KOPencil: فتح شريط الأدوات"
+
+msgid "KOPencil: Toggle drawing"
+msgstr "KOPencil: تبديل الرسم"
+
+msgid "PDF exported:\n%s"
+msgstr "تم تصدير PDF:\n%s"
+
+msgid "Preview cache cleared."
+msgstr "تم مسح ذاكرة المعاينة المؤقتة."
+
+msgid "Smart EPUB stylus annotation where ink and drawings follow text as font size changes, plus PDF tracking, 6 pen engines, custom pen case, color spectrum, and PDF/PNG export. Developed by yanllsama."
+msgstr "تدوين ذكي بالقلم في EPUB يتبع النص عند تغيير حجم الخط، مع تتبع PDF و6 محركات قلم وحافظة أقلام مخصصة وطيف ألوان وتصدير PDF/PNG. تطوير yanllsama."
+
+msgid "This page has notes drawn in a different layout or rotation."
+msgstr "تحتوي هذه الصفحة على ملاحظات مرسومة بتخطيط أو تدوير مختلف."
+
+msgid "Updates & About"
+msgstr "التحديثات وحول الإضافة"
+
+msgid "Add color label"
+msgstr "إضافة تسمية للون"
+
+msgid "Annotated Pages"
+msgstr "الصفحات المُدوَّن عليها"
+
+msgid "Clear"
+msgstr "مسح"
+
+msgid "Color Label"
+msgstr "تسمية اللون"
+
+msgid "Color Labels"
+msgstr "تسميات الألوان"
+
+msgid "Delete Selected"
+msgstr "حذف المحدد"
+
+msgid "Deselect"
+msgstr "إلغاء التحديد"
+
+msgid "Draw a loop around strokes to select, drag to move, recolor or delete."
+msgstr "ارسم دائرة حول الخطوط لتحديدها أو سحبها أو تغيير لونها أو حذفها."
+
+msgid "ERASER MODE"
+msgstr "وضع الممحاة"
+
+msgid "Export annotated pages only (PDF)"
+msgstr "تصدير الصفحات المُدوَّن عليها فقط (PDF)"
+
+msgid "Hide drawings temporarily"
+msgstr "إخفاء الرسومات مؤقتاً"
+
+msgid "Highlighter"
+msgstr "تمييز"
+
+msgid "KOPencil: Hide/Show drawings"
+msgstr "KOPencil: إخفاء/إظهار الرسومات"
+
+msgid "KOPencil: Next annotated page"
+msgstr "KOPencil: الصفحة المُدوَّن عليها التالية"
+
+msgid "KOPencil: Previous annotated page"
+msgstr "KOPencil: الصفحة المُدوَّن عليها السابقة"
+
+msgid "Label"
+msgstr "تسمية"
+
+msgid "Lasso"
+msgstr "تحديد حر"
+
+msgid "Modulate pen stroke thickness using hardware pen pressure."
+msgstr "يعدل سُمك الخط تلقائياً حسب ضغط القلم."
+
+msgid "Move (Drag)"
+msgstr "نقل (سحب)"
+
+msgid "No annotated pages in this book."
+msgstr "لا توجد صفحات مُدوَّن عليها في هذا الكتاب."
+
+msgid "Nothing to redo."
+msgstr "لا يوجد شيء لإعادته."
+
+msgid "Page"
+msgstr "صفحة"
+
+msgid "Partial"
+msgstr "جزئي"
+
+msgid "Pause at stroke end to snap lines, arrows, brackets, boxes & circles."
+msgstr "توقف لحظة في نهاية الخط لتحويله إلى خط أو سهم أو قوس أو مربع أو دائرة."
+
+msgid "Quickly zigzag over ink to erase without switching tools."
+msgstr "اشطب سريعاً فوق الرسم لمسحه دون تبديل الأداة."
+
+msgid "STAMPS"
+msgstr "الأختام"
+
+msgid "Save"
+msgstr "حفظ"
+
+msgid "Scribble to erase"
+msgstr "الشطب للمسح"
+
+msgid "Selected %d stroke(s) — drag inside box to move"
+msgstr "تم تحديد %d خط(وط) — اسحب داخل الإطار للنقل"
+
+msgid "Stamps"
+msgstr "الأختام"
+
+msgid "Stylus pressure sensitivity"
+msgstr "حساسية ضغط القلم"
+
+msgid "Tap anywhere on the page with your stylus to place a stamp."
+msgstr "انقر بالقلم في أي مكان على الصفحة لوضع الختم."
+
+msgid "Whole"
+msgstr "كامل"
+
+msgid "e.g. Important, Quote, Research"
+msgstr "مثال: مهم، اقتباس، بحث"
+
+msgid "strokes"
+msgstr "خطوط"
+
+msgid "Auto reading stamps"
+msgstr "أختام القراءة التلقائية"
+
+msgid "Pause after drawing checkmark, star or question mark to snap cleanly."
+msgstr "توقف لحظة بعد رسم علامة صح أو نجمة أو علامة استفهام."
+
+msgid "Freehand eraser"
+msgstr "ممحاة حرة"
+
+msgid "Area eraser"
+msgstr "ممحاة المنطقة"
+
+msgid "Drag a rectangle over drawings or objects to select, move, recolor or delete."
+msgstr "اسحب مستطيلاً فوق الرسومات أو العناصر لتحديدها أو نقلها أو تغيير لونها أو حذفها."
+
+msgid "Freehand"
+msgstr "حر"
+
+msgid "Rectangle"
+msgstr "مستطيل"
+
+msgid "SELECTION MODE"
+msgstr "وضع التحديد"
+
+msgid "Stroke eraser"
+msgstr "ممحاة الخط"
+
+msgid "No drawings on this page."
+msgstr "لا توجد رسومات في هذه الصفحة."
+
+msgid "Clear all drawings on this page?"
+msgstr "هل تريد مسح جميع الرسومات في هذه الصفحة؟"
+
+msgid "No drawings in this book."
+msgstr "لا توجد رسومات في هذا الكتاب."
+
+msgid "DELETE"
+msgstr "حذف"
+
+msgid "This will permanently delete all drawings in this book.\nType \"%s\" to confirm:"
+msgstr "سيؤدي هذا إلى حذف جميع الرسومات في هذا الكتاب نهائياً.\nاكتب \"%s\" للتأكيد:"
+
+msgid "All drawings in this book have been deleted."
+msgstr "تم حذف جميع الرسومات في هذا الكتاب."
+
+msgid "Please type \"%s\" to confirm."
+msgstr "يرجى كتابة \"%s\" للتأكيد."

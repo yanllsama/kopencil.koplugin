@@ -18,7 +18,9 @@ LuaJIT / Lua 5.1 compatible.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local CenterContainer = require("ui/widget/container/centercontainer")
+local ColorLabels = require("lib/color_labels")
 local ColorSpectrum = require("lib/color_spectrum")
+local Features = require("lib/features")
 local Device = require("device")
 local Event = require("ui/event")
 local Font = require("ui/font")
@@ -52,6 +54,7 @@ local TOOL_PEN         = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
 local TOOL_ACCENT      = "accent"
 local TOOL_ERASER      = "eraser"
+local TOOL_LASSO       = "lasso"
 
 local TOOL_DEFS = {
     { tool = TOOL_PEN,         icon = "pencil.svg",      label_key = "Pencil" },
@@ -173,7 +176,16 @@ local function makeColorSwatch(w, h, fill_color, selected, radius_px, on_tap, on
 end
 
 local function makeSvgIcon(plugin_dir, icon_name, sz, fallback_face)
-    local icon_file = plugin_dir .. "/icons/" .. icon_name
+    local chosen = icon_name
+    if Screen and Screen.night_mode and type(icon_name) == "string" then
+        local night_name = icon_name:gsub("%.svg$", "_night.svg")
+        local nf = io.open(plugin_dir .. "/icons/" .. night_name, "r")
+        if nf then
+            nf:close()
+            chosen = night_name
+        end
+    end
+    local icon_file = plugin_dir .. "/icons/" .. chosen
     local f = io.open(icon_file, "r")
     if f then
         f:close()
@@ -182,6 +194,7 @@ local function makeSvgIcon(plugin_dir, icon_name, sz, fallback_face)
             width = sz, height = sz,
             scale_factor = 0,
             alpha = true,
+            is_icon = true,
         }
     end
     return TextWidget:new{ text = "•", face = fallback_face, fgcolor = CHARCOAL }
@@ -587,10 +600,7 @@ local PopupPanel = InputContainer:extend{
 
 function PopupPanel:buildFrame()
     self._slider_widget = nil
-    if self.pencil and self.pencil.modern_ui_enabled then
-        return self:buildModernFrame()
-    end
-    return self:buildClassicFrame()
+    return self:buildModernFrame()
 end
 
 -- ============================================================================
@@ -658,47 +668,21 @@ function PopupPanel:buildModernFrame()
         end))
     end
 
+    if Features.isEnabled("lasso_select") then
+        local lasso_active = (not is_pencase and active_tool == TOOL_LASSO)
+        table.insert(rail_col, VerticalSpan:new{ width = rail_gap })
+        table.insert(rail_col, makeCircleToolButton(self.plugin_dir, "lasso.svg", rail_btn, lasso_active, icon_fb, function()
+            panel_ref.active_view = "tool"
+            plugin:setTool(TOOL_LASSO)
+            panel_ref:rebuildInPlace()
+        end))
+    end
+
     table.insert(rail_col, VerticalSpan:new{ width = rail_gap })
     table.insert(rail_col, makeSoftPill("★", rail_btn, rail_btn, chip_face, is_pencase, function()
         self.active_view = "pencase"
         panel_ref:rebuildInPlace()
     end))
-
-    table.insert(rail_col, VerticalSpan:new{ width = s(10) })
-    table.insert(rail_col, LineWidget:new{ dimen = Geom:new{ w = rail_btn - s(8), h = 1 }, background = LIGHT_BORDER })
-    table.insert(rail_col, VerticalSpan:new{ width = s(10) })
-
-    if plugin.toolbar_show_undo then
-        table.insert(rail_col, makeSoftPill("↩", rail_btn, s(34), chip_face, false, function()
-            if plugin.undo_stack and #plugin.undo_stack > 0 then
-                plugin:undoLastStroke()
-            else
-                UIManager:show(InfoMessage:new{ text = _("Nothing to undo."), timeout = 1.2 })
-            end
-        end))
-        table.insert(rail_col, VerticalSpan:new{ width = s(6) })
-    end
-
-    local gear = InputContainer:new{
-        dimen = Geom:new{ w = rail_btn, h = s(34) },
-        [1] = FrameContainer:new{
-            width = rail_btn, height = s(34),
-            bordersize = 1, color = LIGHT_BORDER, background = Blitbuffer.COLOR_WHITE,
-            radius = s(12), padding = 0, margin = 0,
-            [1] = CenterContainer:new{
-                dimen = Geom:new{ w = rail_btn - 2, h = s(34) - 2 },
-                [1] = IconWidget:new{ icon = "appbar.settings", width = math.max(12, s(18)), height = math.max(12, s(18)) },
-            },
-        },
-    }
-    gear.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = function() return gear.dimen end } } }
-    function gear:onTap()
-        UIManager:close(plugin._toolbar_widget)
-        plugin._toolbar_widget = nil
-        UIManager:nextTick(function() plugin:showSettingsDialog() end)
-        return true
-    end
-    table.insert(rail_col, gear)
 
     -- RIGHT CONTENT PANEL
     local right_inner = VerticalGroup:new{ align = "left" }
@@ -716,29 +700,127 @@ function PopupPanel:buildModernFrame()
     table.insert(right_inner, VerticalSpan:new{ width = s(8) })
 
     local close_sz = s(34)
-    local hdr_title = is_pencase and _("My Pens") or (tool_titles[active_tool] or _("Pencil"))
+    local extra_titles = {
+        [TOOL_LASSO] = _("Lasso"),
+    }
+    local hdr_title = is_pencase and _("My Pens") or (tool_titles[active_tool] or extra_titles[active_tool] or _("Pencil"))
+
+    -- Top-right compact action cluster: [ ↩  ↪  ◉/◌  ≡  ⚙  × ]
+    local hdr_gap = s(4)
+    local hdr_btns = HorizontalGroup:new{ align = "center" }
+    local function addHdrBtn(w)
+        if #hdr_btns > 0 then table.insert(hdr_btns, HorizontalSpan:new{ width = hdr_gap }) end
+        table.insert(hdr_btns, w)
+    end
+    if plugin.toolbar_show_undo then
+        addHdrBtn(makeSoftPill("↩", close_sz, close_sz, chip_face, false, function()
+            if plugin._store and plugin._store:canUndo() then
+                plugin:undoLastStroke()
+            else
+                UIManager:show(InfoMessage:new{ text = _("Nothing to undo."), timeout = 1.2 })
+            end
+        end))
+        if Features.isEnabled("redo") then
+            addHdrBtn(makeSoftPill("↪", close_sz, close_sz, chip_face, false, function()
+                if plugin._store and plugin._store:canRedo() then
+                    plugin:redoLastStroke()
+                else
+                    UIManager:show(InfoMessage:new{ text = _("Nothing to redo."), timeout = 1.2 })
+                end
+            end))
+        end
+    end
+    if Features.isEnabled("hide_drawings") then
+        addHdrBtn(makeSoftPill(plugin.drawings_hidden and "◌" or "◉", close_sz, close_sz, chip_face, plugin.drawings_hidden == true, function()
+            plugin:toggleDrawingsVisibility()
+            panel_ref:rebuildInPlace()
+        end))
+    end
+    if Features.isEnabled("annotated_pages_browser") then
+        addHdrBtn(makeSoftPill("≡", close_sz, close_sz, chip_face, false, function()
+            UIManager:close(plugin._toolbar_widget)
+            plugin._toolbar_widget = nil
+            UIManager:nextTick(function() plugin:showAnnotatedPages() end)
+        end))
+    end
+    local gear = InputContainer:new{
+        dimen = Geom:new{ w = close_sz, h = close_sz },
+        [1] = FrameContainer:new{
+            width = close_sz, height = close_sz,
+            bordersize = 1, color = LIGHT_BORDER, background = Blitbuffer.COLOR_WHITE,
+            radius = s(12), padding = 0, margin = 0,
+            [1] = CenterContainer:new{
+                dimen = Geom:new{ w = close_sz - 2, h = close_sz - 2 },
+                [1] = IconWidget:new{ icon = "appbar.settings", width = math.max(14, s(18)), height = math.max(14, s(18)) },
+            },
+        },
+    }
+    gear.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = function() return gear.dimen end } } }
+    function gear:onTap()
+        UIManager:close(plugin._toolbar_widget)
+        plugin._toolbar_widget = nil
+        UIManager:nextTick(function() plugin:showSettingsDialog() end)
+        return true
+    end
+    addHdrBtn(gear)
+    addHdrBtn(makeSoftPill("×", close_sz, close_sz, title_face, false, function()
+        UIManager:close(plugin._toolbar_widget)
+        plugin._toolbar_widget = nil
+    end))
+
+    local hdr_btns_w = hdr_btns:getSize().w
     local title_w = TextWidget:new{
         text = hdr_title,
         face = title_face,
         bold = true,
         fgcolor = CHARCOAL,
-        max_width = math.max(60, inner_w - close_sz - s(8)),
+        max_width = math.max(50, inner_w - hdr_btns_w - s(6)),
     }
-    local close_btn = makeSoftPill("×", close_sz, close_sz, chip_face, false, function()
-        UIManager:close(plugin._toolbar_widget)
-        plugin._toolbar_widget = nil
-    end)
     table.insert(right_inner, HorizontalGroup:new{
         align = "center",
         title_w,
-        HorizontalSpan:new{ width = math.max(s(6), inner_w - title_w:getSize().w - close_sz) },
-        close_btn,
+        HorizontalSpan:new{ width = math.max(s(4), inner_w - title_w:getSize().w - hdr_btns_w) },
+        hdr_btns,
     })
     table.insert(right_inner, VerticalSpan:new{ width = s(10) })
     table.insert(right_inner, LineWidget:new{ dimen = Geom:new{ w = inner_w, h = 1 }, background = HAIRLINE })
     table.insert(right_inner, VerticalSpan:new{ width = s(12) })
 
-    if not is_pencase then
+    if not is_pencase and active_tool == TOOL_LASSO then
+        table.insert(right_inner, TextWidget:new{ text = _("SELECTION MODE"), face = sec_face, bold = true, fgcolor = MUTED_TXT })
+        table.insert(right_inner, VerticalSpan:new{ width = s(8) })
+        local lm_gap = s(8)
+        local lm_w = math.floor((inner_w - lm_gap) / 2)
+        local cur_lm = plugin.lasso_mode or "freehand"
+        table.insert(right_inner, HorizontalGroup:new{
+            align = "center",
+            makeSoftPill(_("Freehand"), lm_w, s(34), tiny_face, cur_lm == "freehand", function()
+                plugin:setLassoMode("freehand")
+                panel_ref:rebuildInPlace()
+            end),
+            HorizontalSpan:new{ width = lm_gap },
+            makeSoftPill(_("Rectangle"), lm_w, s(34), tiny_face, cur_lm == "rect", function()
+                plugin:setLassoMode("rect")
+                panel_ref:rebuildInPlace()
+            end),
+        })
+        table.insert(right_inner, VerticalSpan:new{ width = s(10) })
+        table.insert(right_inner, TextWidget:new{
+            text = (cur_lm == "rect")
+                and _("Drag a rectangle over drawings or objects to select, move, recolor or delete.")
+                or _("Draw a loop around strokes to select, drag to move, recolor or delete."),
+            face = tiny_face,
+            fgcolor = MUTED_TXT,
+            max_width = inner_w,
+        })
+        if plugin._lasso and plugin._lasso:hasSelection() then
+            table.insert(right_inner, VerticalSpan:new{ width = s(12) })
+            table.insert(right_inner, makeSoftPill(_("Deselect"), inner_w, s(36), chip_face, false, function()
+                plugin._lasso:clear(true)
+                panel_ref:rebuildInPlace()
+            end))
+        end
+    elseif not is_pencase then
         -- Pen Type dropdown (only on Pencil tab)
         if active_tool == TOOL_PEN then
             local dd_h = s(38)
@@ -894,6 +976,26 @@ function PopupPanel:buildModernFrame()
                     plugin:saveSettings()
                 end,
             }))
+            if Features.isEnabled("smart_eraser_modes") then
+                table.insert(right_inner, VerticalSpan:new{ width = s(10) })
+                table.insert(right_inner, TextWidget:new{ text = _("ERASER MODE"), face = sec_face, bold = true, fgcolor = MUTED_TXT })
+                table.insert(right_inner, VerticalSpan:new{ width = s(6) })
+                local em_gap = s(8)
+                local em_w = math.floor((inner_w - em_gap) / 2)
+                local cur_em = plugin.eraser_mode or "stroke"
+                table.insert(right_inner, HorizontalGroup:new{
+                    align = "center",
+                    makeSoftPill(_("Stroke eraser"), em_w, s(34), tiny_face, cur_em == "stroke", function()
+                        plugin:setEraserMode("stroke")
+                        panel_ref:rebuildInPlace()
+                    end),
+                    HorizontalSpan:new{ width = em_gap },
+                    makeSoftPill(_("Area eraser"), em_w, s(34), tiny_face, cur_em == "partial", function()
+                        plugin:setEraserMode("partial")
+                        panel_ref:rebuildInPlace()
+                    end),
+                })
+            end
         end
 
         -- Colors (5+5 immutable presets + My Saved Colors + Spectrum)
@@ -953,6 +1055,21 @@ function PopupPanel:buildModernFrame()
                 end))
             end
             table.insert(right_inner, row)
+
+            if Features.isEnabled("color_labels") and cur_cname then
+                local lbl_txt = ColorLabels.get(plugin, cur_cname)
+                local chip_txt = lbl_txt
+                    and string.format("%s: %s  ✎", _("Label"), lbl_txt)
+                    or (_("Add color label") .. "  ✎")
+                table.insert(right_inner, VerticalSpan:new{ width = s(8) })
+                table.insert(right_inner, makeSoftPill(chip_txt, inner_w, s(30), tiny_face, lbl_txt ~= nil, function()
+                    ColorLabels.editSingle(plugin, cur_cname, _, function()
+                        if panel_ref and panel_ref.rebuildInPlace then
+                            panel_ref:rebuildInPlace()
+                        end
+                    end)
+                end))
+            end
 
             local saved_colors = plugin.custom_colors or {}
             if #saved_colors > 0 then
@@ -1142,583 +1259,12 @@ function PopupPanel:buildModernFrame()
     }
 end
 
-function PopupPanel:buildClassicFrame()
-    local plugin        = self.pencil
-    local _             = self.tr
-    local sc            = function(v) return Screen:scaleBySize(v) end
-    local sw            = Screen:getWidth()
-    local toolbar_scale = G_reader_settings:readSetting("kopencil_toolbar_scale") or 0.55
-    local s             = function(v) return math.max(1, math.floor(sc(v * toolbar_scale) + 0.5)) end
-
-    local panel_w     = math.min(sw - sc(24), s(420))
-    local pad         = s(18)
-    local inner_w     = panel_w - pad * 2
-    local panel_ref   = self
-
-    -- Font:getFace() already applies Screen:scaleBySize internally!
-    local fs          = function(pt) return math.max(9, math.floor(pt * toolbar_scale + 0.5)) end
-    local tab_face    = Font:getFace("cfont", fs(20))
-    local sec_face    = Font:getFace("infofont", fs(17))
-    local chip_face   = Font:getFace("infofont", fs(19))
-    local tiny_face   = Font:getFace("infofont", fs(16))
-    local icon_fb     = Font:getFace("cfont", fs(22))
-
-    local active_tool  = plugin.current_tool or TOOL_PEN
-    local is_eraser    = (active_tool == TOOL_ERASER)
-    local active_style = plugin.current_pen_style or PenEngine.STYLE_FINELINER
-    local cur_width    = plugin.tool_settings[active_tool] and plugin.tool_settings[active_tool].width or (is_eraser and 20 or 3)
-    local cur_col      = plugin.tool_settings[active_tool] and plugin.tool_settings[active_tool].color or Blitbuffer.COLOR_BLACK
-    local theme_col    = (not is_eraser and cur_col) or (plugin.tool_settings[TOOL_PEN] and plugin.tool_settings[TOOL_PEN].color) or Blitbuffer.COLOR_BLACK
-    setActiveAccent(theme_col)
-
-    local style_labels = {
-        fineliner   = _("Fineliner"),
-        ballpoint   = _("Ballpoint"),
-        fountain    = _("Fountain"),
-        calligraphy = _("Calligraphy"),
-        pencil      = _("Graphite"),
-    }
-
-    local inner = VerticalGroup:new{ align = "left" }
-
-    -- Soft drag grip
-    table.insert(inner, CenterContainer:new{
-        dimen = Geom:new{ w = inner_w, h = s(8) },
-        [1] = FrameContainer:new{
-            width = s(48), height = math.max(3, s(4)),
-            bordersize = 0, background = LIGHT_BORDER,
-            radius = 2, padding = 0, margin = 0,
-            [1] = WidgetContainer:new{ dimen = Geom:new{ w = s(48), h = math.max(3, s(4)) } },
-        },
-    })
-    table.insert(inner, VerticalSpan:new{ width = s(10) })
-
-    -- Top soft bar: [Tools | My Pens] + [Undo] [Settings] [Close]
-    local hdr_h = s(38)
-    local act_sz = hdr_h
-    local actions = HorizontalGroup:new{ align = "center" }
-    local actions_w = 0
-
-    if plugin.toolbar_show_undo then
-        table.insert(actions, makeSoftPill("↩", act_sz, hdr_h, chip_face, false, function()
-            if plugin.undo_stack and #plugin.undo_stack > 0 then
-                plugin:undoLastStroke()
-            else
-                UIManager:show(InfoMessage:new{ text = _("Nothing to undo."), timeout = 1.2 })
-            end
-        end))
-        table.insert(actions, HorizontalSpan:new{ width = s(6) })
-        actions_w = actions_w + act_sz + s(6)
-    end
-
-    local gear = InputContainer:new{
-        dimen = Geom:new{ w = act_sz, h = hdr_h },
-        [1] = FrameContainer:new{
-            width = act_sz, height = hdr_h,
-            bordersize = 1, color = LIGHT_BORDER, background = SURFACE_BG,
-            radius = math.max(0, math.floor(hdr_h / 2) - 2), padding = 0, margin = 0,
-            [1] = CenterContainer:new{
-                dimen = Geom:new{ w = act_sz - 2, h = hdr_h - 2 },
-                [1] = IconWidget:new{ icon = "appbar.settings", width = math.max(12, s(20)), height = math.max(12, s(20)) },
-            },
-        },
-    }
-    gear.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = function() return gear.dimen end } } }
-    function gear:onTap()
-        UIManager:close(plugin._toolbar_widget)
-        plugin._toolbar_widget = nil
-        UIManager:nextTick(function() plugin:showSettingsDialog() end)
-        return true
-    end
-    table.insert(actions, gear)
-    table.insert(actions, HorizontalSpan:new{ width = s(6) })
-    actions_w = actions_w + act_sz + s(6)
-
-    table.insert(actions, makeSoftPill("×", act_sz, hdr_h, chip_face, false, function()
-        UIManager:close(plugin._toolbar_widget)
-        plugin._toolbar_widget = nil
-    end))
-    actions_w = actions_w + act_sz
-
-    local switch_avail = math.max(80, inner_w - actions_w - s(10))
-    local tab_w = math.floor((switch_avail - s(6)) / 2)
-    local tabs = HorizontalGroup:new{
-        align = "center",
-        makeSoftPill(_("Tools"), tab_w, hdr_h, tab_face, self.active_view == "tools", function()
-            if self.active_view ~= "tools" then
-                self.active_view = "tools"
-                panel_ref:rebuildInPlace()
-            end
-        end),
-        HorizontalSpan:new{ width = s(6) },
-        makeSoftPill(_("My Pens"), tab_w, hdr_h, tab_face, self.active_view == "pencase", function()
-            if self.active_view ~= "pencase" then
-                self.active_view = "pencase"
-                panel_ref:rebuildInPlace()
-            end
-        end),
-    }
-
-    table.insert(inner, HorizontalGroup:new{
-        align = "center",
-        tabs,
-        HorizontalSpan:new{ width = math.max(0, inner_w - (tab_w * 2 + s(6)) - actions_w) },
-        actions,
-    })
-    table.insert(inner, VerticalSpan:new{ width = s(12) })
-    table.insert(inner, LineWidget:new{ dimen = Geom:new{ w = inner_w, h = 1 }, background = HAIRLINE })
-    table.insert(inner, VerticalSpan:new{ width = s(14) })
-
-    -- ========================================================================
-    -- VIEW A: TOOLS
-    -- ========================================================================
-    if self.active_view == "tools" then
-        -- 1. User's 4 SVG tool icons
-        local tool_d = s(60)
-        local tool_gap = math.max(s(8), math.floor((inner_w - tool_d * 4) / 3))
-        local tool_row = HorizontalGroup:new{ align = "center" }
-        for i, td in ipairs(TOOL_DEFS) do
-            if i > 1 then table.insert(tool_row, HorizontalSpan:new{ width = tool_gap }) end
-            local tref = td.tool
-            table.insert(tool_row, makeCircleToolButton(self.plugin_dir, td.icon, tool_d, active_tool == tref, icon_fb, function()
-                if plugin.current_tool ~= tref then
-                    plugin:setTool(tref)
-                    panel_ref:rebuildInPlace()
-                end
-            end))
-        end
-        table.insert(inner, CenterContainer:new{
-            dimen = Geom:new{ w = inner_w, h = tool_d },
-            [1] = tool_row,
-        })
-
-        -- 2. Clean Dropdown Row for Pen Type (opens OVER this panel)
-        if active_tool == TOOL_PEN then
-            table.insert(inner, VerticalSpan:new{ width = s(14) })
-            local dd_h = s(40)
-            local dd_left = TextWidget:new{
-                text = _("PEN TYPE") .. ":  " .. (style_labels[active_style] or _("Fineliner")),
-                face = chip_face,
-                bold = false,
-                fgcolor = CHARCOAL,
-                max_width = math.max(80, inner_w - s(44)),
-            }
-            local dd_arrow = TextWidget:new{
-                text = "▾",
-                face = chip_face,
-                fgcolor = MUTED_TXT,
-            }
-            local dd_sp = math.max(s(6), inner_w - s(24) - dd_left:getSize().w - dd_arrow:getSize().w)
-            local dd_row = HorizontalGroup:new{
-                align = "center",
-                dd_left,
-                HorizontalSpan:new{ width = dd_sp },
-                dd_arrow,
-            }
-            local dd_btn = InputContainer:new{
-                dimen = Geom:new{ w = inner_w, h = dd_h },
-                [1] = FrameContainer:new{
-                    width = inner_w, height = dd_h,
-                    bordersize = 1,
-                    color = LIGHT_BORDER,
-                    background = SURFACE_BG,
-                    radius = s(12),
-                    padding_left = s(12),
-                    padding_right = s(12),
-                    padding_top = 0,
-                    padding_bottom = 0,
-                    [1] = CenterContainer:new{
-                        dimen = Geom:new{ w = inner_w - s(24), h = dd_h - 2 },
-                        [1] = dd_row,
-                    },
-                },
-            }
-            dd_btn.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = function() return dd_btn.dimen end } } }
-            function dd_btn:onTap()
-                showPenTypePicker(plugin, _, panel_ref.dimen, function()
-                    panel_ref:rebuildInPlace()
-                end)
-                return true
-            end
-            table.insert(inner, dd_btn)
-        end
-
-        -- 3. Width Slider (NeoSlider fluency engine: 20ms fast dirty strip + zero-overlap value box)
-        table.insert(inner, VerticalSpan:new{ width = s(14) })
-        local min_w = is_eraser and 8 or 1
-        local max_w = is_eraser and 60 or 15
-        local size_lbl = TextWidget:new{
-            text = is_eraser and _("ERASER SIZE") or _("PEN SIZE"),
-            face = sec_face, bold = true, fgcolor = MUTED_TXT,
-        }
-        local size_val = TextWidget:new{
-            text = tostring(cur_width) .. " px",
-            face = sec_face, bold = true, fgcolor = CHARCOAL,
-        }
-        local sample_val = TextWidget:new{
-            text = tostring(max_w) .. " px",
-            face = sec_face, bold = true,
-        }
-        local val_box_w = sample_val:getSize().w + s(4)
-        local val_box_h = math.max(size_lbl:getSize().h, size_val:getSize().h)
-        sample_val:free()
-        local val_box = RightContainer:new{
-            dimen = Geom:new{ w = val_box_w, h = val_box_h },
-            size_val,
-        }
-        local orig_val_paint = val_box.paintTo
-        val_box.paintTo = function(self, bb, x, y)
-            self._paint_x = x
-            self._paint_y = y
-            return orig_val_paint(self, bb, x, y)
-        end
-        table.insert(inner, HorizontalGroup:new{
-            align = "center",
-            size_lbl,
-            HorizontalSpan:new{ width = math.max(0, inner_w - size_lbl:getSize().w - val_box_w) },
-            val_box,
-        })
-        table.insert(inner, VerticalSpan:new{ width = s(8) })
-
-        local step_sz = s(38)
-        local slider
-        slider = SliderWidget:new{
-            width = math.max(60, inner_w - step_sz * 2 - s(16)),
-            height = s(28),
-            min_val = min_w, max_val = max_w, value = cur_width,
-            show_parent = panel_ref,
-            fill_color = Blitbuffer.COLOR_BLACK,
-            knob_color = Blitbuffer.COLOR_BLACK,
-            knob_bg_color = Blitbuffer.COLOR_WHITE,
-            value_label = size_val,
-            value_box = val_box,
-            value_format = function(v) return tostring(v) .. " px" end,
-            is_drag_blocked = function() return panel_ref._drag_ctx ~= nil end,
-            callback = function(val, is_dragging)
-                plugin:setPenWidth(val, is_dragging)
-            end,
-        }
-        panel_ref._slider_widget = slider
-        local step_d = is_eraser and 4 or 1
-        table.insert(inner, HorizontalGroup:new{
-            align = "center",
-            makeSoftPill("−", step_sz, step_sz, chip_face, false, function() slider:setValue(slider.value - step_d, false) end),
-            HorizontalSpan:new{ width = s(8) },
-            slider,
-            HorizontalSpan:new{ width = s(8) },
-            makeSoftPill("+", step_sz, step_sz, chip_face, false, function() slider:setValue(slider.value + step_d, false) end),
-        })
-
-        -- Contextual iOS toggles below width slider (themed with active pen color!)
-        if active_tool == TOOL_PEN then
-            table.insert(inner, VerticalSpan:new{ width = s(10) })
-            table.insert(inner, ToggleSwitch.buildRow({
-                width = inner_w,
-                title = _("Straight line"),
-                title_size = fs(19),
-                checked = plugin.pen_straight_line,
-                accent_color = ACTIVE_ACCENT,
-                show_parent = panel_ref,
-                callback = function(v)
-                    plugin.pen_straight_line = v
-                    plugin:saveSettings()
-                end,
-            }))
-        elseif active_tool == TOOL_HIGHLIGHTER then
-            table.insert(inner, VerticalSpan:new{ width = s(10) })
-            table.insert(inner, ToggleSwitch.buildRow({
-                width = inner_w,
-                title = _("Auto straight line"),
-                title_size = fs(19),
-                checked = plugin.highlighter_straight_line,
-                accent_color = ACTIVE_ACCENT,
-                show_parent = panel_ref,
-                callback = function(v)
-                    plugin.highlighter_straight_line = v
-                    plugin:saveSettings()
-                end,
-            }))
-            table.insert(inner, ToggleSwitch.buildRow({
-                width = inner_w,
-                title = _("Clean highlighter wash"),
-                title_size = fs(19),
-                checked = plugin.clean_highlighter_wash,
-                accent_color = ACTIVE_ACCENT,
-                show_parent = panel_ref,
-                callback = function(v)
-                    plugin.clean_highlighter_wash = v
-                    plugin:saveSettings()
-                    UIManager:setDirty(plugin.view, "ui")
-                end,
-            }))
-        elseif is_eraser then
-            table.insert(inner, VerticalSpan:new{ width = s(12) })
-            table.insert(inner, ToggleSwitch.buildRow({
-                width = inner_w,
-                title = _("Eraser ring cursor"),
-                title_size = fs(19),
-                checked = plugin.eraser_ring_enabled,
-                accent_color = ACTIVE_ACCENT,
-                show_parent = panel_ref,
-                callback = function(v)
-                    plugin.eraser_ring_enabled = v
-                    plugin:saveSettings()
-                end,
-            }))
-        end
-
-        -- 4. Strictly Immutable 5 + 5 Preset Colors + Dedicated "My Saved Colors" Section
-        if not is_eraser then
-            table.insert(inner, VerticalSpan:new{ width = s(16) })
-
-            local spec_text = _("Color Spectrum") .. " ›"
-            local spec_measure = TextWidget:new{ text = spec_text, face = tiny_face }
-            local spec_w = math.min(math.floor(inner_w * 0.58), spec_measure:getSize().w + s(24))
-            local spec_btn = makeSoftPill(spec_text, spec_w, s(32), tiny_face, false, function()
-                UIManager:close(plugin._toolbar_widget)
-                plugin._toolbar_widget = nil
-                UIManager:nextTick(function()
-                    ColorSpectrum.show{
-                        title = _("Color Spectrum"),
-                        initial_color = cur_col,
-                        tr = _,
-                        on_pick = function(col, hex)
-                            plugin:setPenColor(col, hex)
-                            UIManager:nextTick(function() plugin:showToolbarPanel() end)
-                        end,
-                        on_save = function(col, hex)
-                            plugin:saveCustomColor(hex)
-                            plugin:setPenColor(col, hex)
-                            UIManager:nextTick(function() plugin:showToolbarPanel() end)
-                        end,
-                    }
-                end)
-            end)
-            local clbl = TextWidget:new{ text = _("PEN COLOR"), face = sec_face, bold = true, fgcolor = MUTED_TXT }
-            table.insert(inner, HorizontalGroup:new{
-                align = "center",
-                clbl,
-                HorizontalSpan:new{ width = math.max(s(6), inner_w - clbl:getSize().w - spec_w) },
-                spec_btn,
-            })
-            table.insert(inner, VerticalSpan:new{ width = s(12) })
-
-            -- Immutable 5 + 5 preset color swatches
-            local cur_cname = plugin.tool_settings[active_tool].color_name
-            local cols = 5
-            local cgap = s(10)
-            local sw_w = math.floor((inner_w - cgap * (cols - 1)) / cols)
-            local sw_h = math.max(s(28), math.floor(sw_w * 0.62))
-            local sw_r = s(10)
-            local row = HorizontalGroup:new{ align = "center" }
-            local preset_count = math.min(#plugin.available_colors, 10)
-            for i = 1, preset_count do
-                local c_info = plugin.available_colors[i]
-                if i > 1 and (i - 1) % cols == 0 then
-                    table.insert(inner, row)
-                    table.insert(inner, VerticalSpan:new{ width = s(10) })
-                    row = HorizontalGroup:new{ align = "center" }
-                end
-                if (i - 1) % cols > 0 then table.insert(row, HorizontalSpan:new{ width = cgap }) end
-                table.insert(row, makeColorSwatch(sw_w, sw_h, c_info.color, cur_cname == c_info.name, sw_r, function()
-                    plugin:setPenColor(c_info.color, c_info.name)
-                    panel_ref:rebuildInPlace()
-                end))
-            end
-            table.insert(inner, row)
-
-            -- Dedicated "My Saved Colors" row (never overwrites presets!)
-            local saved_colors = plugin.custom_colors or {}
-            if #saved_colors > 0 then
-                table.insert(inner, VerticalSpan:new{ width = s(12) })
-                local saved_lbl = TextWidget:new{ text = _("MY SAVED COLORS"), face = sec_face, bold = true, fgcolor = MUTED_TXT }
-                local del_hint = TextWidget:new{ text = _("Hold to delete"), face = tiny_face, fgcolor = MUTED_TXT }
-                table.insert(inner, HorizontalGroup:new{
-                    align = "center",
-                    saved_lbl,
-                    HorizontalSpan:new{ width = math.max(s(6), inner_w - saved_lbl:getSize().w - del_hint:getSize().w) },
-                    del_hint,
-                })
-                table.insert(inner, VerticalSpan:new{ width = s(8) })
-                local srow = HorizontalGroup:new{ align = "center" }
-                local shown = 0
-                for _, hx in ipairs(saved_colors) do
-                    local col = PenEngine.hexToColor(hx)
-                    if col and shown < 5 then
-                        if shown > 0 then table.insert(srow, HorizontalSpan:new{ width = cgap }) end
-                        local hex_ref = hx
-                        table.insert(srow, makeColorSwatch(sw_w, sw_h, col, cur_cname == hex_ref, sw_r, function()
-                            plugin:setPenColor(col, hex_ref)
-                            panel_ref:rebuildInPlace()
-                        end, function()
-                            plugin:removeCustomColor(hex_ref)
-                            panel_ref:rebuildInPlace()
-                        end))
-                        shown = shown + 1
-                    end
-                end
-                table.insert(inner, srow)
-            end
-        end
-
-    -- ========================================================================
-    -- VIEW B: MY PENS / PEN CASE
-    -- ========================================================================
-    else
-        local saved_pens = PenCase.load(_)
-        local card_gap = s(12)
-        local card_w = math.floor((inner_w - card_gap) / 2)
-        local card_h = s(90)
-
-        local hint = TextWidget:new{
-            text = _("Tap a pen to use · Hold to edit or delete"),
-            face = tiny_face,
-            fgcolor = MUTED_TXT,
-            max_width = inner_w,
-        }
-        table.insert(inner, hint)
-        table.insert(inner, VerticalSpan:new{ width = s(10) })
-
-        local items = {}
-        for i, p in ipairs(saved_pens) do
-            items[#items + 1] = { kind = "pen", pen = p, idx = i }
-        end
-        items[#items + 1] = { kind = "add" }
-
-        local max_cards = math.min(#items, 8)
-        for row_start = 1, max_cards, 2 do
-            local row = HorizontalGroup:new{ align = "center" }
-            for col = 0, 1 do
-                local item = items[row_start + col]
-                if item then
-                    if col == 1 then table.insert(row, HorizontalSpan:new{ width = card_gap }) end
-                    if item.kind == "pen" then
-                        local p = item.pen
-                        local p_idx = item.idx
-                        local sel = (plugin.active_custom_pen_id == p.id)
-                        local pcol = PenEngine.hexToColor(p.color_hex) or Blitbuffer.COLOR_BLACK
-                        local bw = sel and 2 or 1
-                        local cw_in = card_w - bw * 2 - s(14)
-                        local col_box = VerticalGroup:new{
-                            align = "center",
-                            PenCase.PenPreviewWidget:new{
-                                width = cw_in,
-                                height = s(40),
-                                style = p.style or "fineliner",
-                                stroke_width = math.min(8, p.width or 3),
-                                color = pcol,
-                                is_marker = (p.tool == TOOL_HIGHLIGHTER),
-                            },
-                            VerticalSpan:new{ width = s(4) },
-                            TextWidget:new{
-                                text = p.name or ("Pen " .. p_idx),
-                                face = chip_face,
-                                bold = sel,
-                                fgcolor = CHARCOAL,
-                                max_width = cw_in,
-                            },
-                        }
-                        local tile = InputContainer:new{
-                            dimen = Geom:new{ w = card_w, h = card_h },
-                            [1] = FrameContainer:new{
-                                width = card_w, height = card_h,
-                                bordersize = bw,
-                                color = sel and CHARCOAL or HAIRLINE,
-                                background = sel and Blitbuffer.COLOR_WHITE or SURFACE_BG,
-                                radius = s(14),
-                                padding = 0, margin = 0,
-                                [1] = CenterContainer:new{
-                                    dimen = Geom:new{ w = card_w - bw * 2, h = card_h - bw * 2 },
-                                    [1] = col_box,
-                                },
-                            },
-                        }
-                        tile.ges_events = {
-                            Tap = { GestureRange:new{ ges = "tap", range = function() return tile.dimen end } },
-                            Hold = { GestureRange:new{ ges = "hold", range = function() return tile.dimen end } },
-                        }
-                        function tile:onTap()
-                            plugin:applyCustomPen(p)
-                            panel_ref:rebuildInPlace()
-                            return true
-                        end
-                        function tile:onHold()
-                            UIManager:close(plugin._toolbar_widget)
-                            plugin._toolbar_widget = nil
-                            UIManager:nextTick(function()
-                                PenCase.showEditor(plugin, _, p_idx, function(updated)
-                                    if updated then plugin:applyCustomPen(updated) end
-                                    plugin:showToolbarPanel()
-                                end)
-                            end)
-                            return true
-                        end
-                        table.insert(row, tile)
-                    else
-                        local add_card = InputContainer:new{
-                            dimen = Geom:new{ w = card_w, h = card_h },
-                            [1] = FrameContainer:new{
-                                width = card_w, height = card_h,
-                                bordersize = 1,
-                                color = LIGHT_BORDER,
-                                background = SURFACE_BG,
-                                radius = s(14),
-                                padding = 0, margin = 0,
-                                [1] = CenterContainer:new{
-                                    dimen = Geom:new{ w = card_w - 2, h = card_h - 2 },
-                                    [1] = VerticalGroup:new{
-                                        align = "center",
-                                        TextWidget:new{ text = "+", face = Font:getFace("cfont", fs(26)), bold = true, fgcolor = CHARCOAL },
-                                        TextWidget:new{ text = _("Add Pen"), face = chip_face, bold = false, fgcolor = CHARCOAL },
-                                    },
-                                },
-                            },
-                        }
-                        add_card.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = function() return add_card.dimen end } } }
-                        function add_card:onTap()
-                            UIManager:close(plugin._toolbar_widget)
-                            plugin._toolbar_widget = nil
-                            UIManager:nextTick(function()
-                                PenCase.showEditor(plugin, _, nil, function(new_pen)
-                                    if new_pen then plugin:applyCustomPen(new_pen) end
-                                    plugin:showToolbarPanel()
-                                end)
-                            end)
-                            return true
-                        end
-                        table.insert(row, add_card)
-                    end
-                end
-            end
-            table.insert(inner, row)
-            if row_start + 2 <= max_cards then
-                table.insert(inner, VerticalSpan:new{ width = card_gap })
-            end
-        end
-    end
-
-    local inner_h = math.max(self._fixed_inner_h or 0, inner:getSize().h)
-    return FrameContainer:new{
-        bordersize = 1,
-        color = SOFT_BORDER,
-        background = Blitbuffer.COLOR_WHITE,
-        radius = s(22),
-        padding = pad,
-        padding_top = s(12),
-        padding_bottom = s(18),
-        [1] = TopContainer:new{
-            dimen = Geom:new{ w = inner_w, h = inner_h },
-            [1] = inner,
-        },
-    }
-end
 
 function PopupPanel:measureStandardHeight()
     local plugin = self.pencil
     if not plugin then return end
     local orig_tool = plugin.current_tool
     local orig_view = self.active_view
-    local is_modern = (plugin.modern_ui_enabled ~= false)
     local max_h = 0
     local probes = {
         { view = "tools", tool = TOOL_PEN },
@@ -1745,13 +1291,8 @@ function PopupPanel:measureStandardHeight()
         local sc = function(v) return Screen:scaleBySize(v) end
         local toolbar_scale = G_reader_settings:readSetting("kopencil_toolbar_scale") or 0.55
         local s = function(v) return math.max(1, math.floor(sc(v * toolbar_scale) + 0.5)) end
-        if is_modern then
-            -- FrameContainer has 2px border + s(4)*2 padding around body_h
-            self._fixed_body_h = math.max(1, max_h - 2 - s(4) * 2)
-        else
-            -- Classic FrameContainer has 2px border + s(12) top + s(18) bottom padding around inner_h
-            self._fixed_inner_h = math.max(1, max_h - 2 - s(12) - s(18))
-        end
+        -- FrameContainer has 2px border + s(4)*2 padding around body_h
+        self._fixed_body_h = math.max(1, max_h - 2 - s(4) * 2)
     end
 end
 
@@ -2431,9 +1972,15 @@ function DockedStrip:buildFrame()
     -- Undo, Full Panel, Settings, Close
     if plugin.toolbar_show_undo then
         table.insert(group, makeSoftPill("↩", btn_sz, sc(28), chip_face, false, function()
-            if plugin.undo_stack and #plugin.undo_stack > 0 then plugin:undoLastStroke() end
+            if plugin._store and plugin._store:canUndo() then plugin:undoLastStroke() end
         end))
         addGap(sc(4))
+        if Features.isEnabled("redo") then
+            table.insert(group, makeSoftPill("↪", btn_sz, sc(28), chip_face, false, function()
+                if plugin._store and plugin._store:canRedo() then plugin:redoLastStroke() end
+            end))
+            addGap(sc(4))
+        end
     end
 
     table.insert(group, makeSoftPill("⤢", btn_sz, sc(26), chip_face, false, function()
@@ -2572,9 +2119,10 @@ function DockedStrip:onCloseWidget()
         self.pencil._toolbar_widget = nil
     end
     UIManager:setDirty("all", function() return "ui", self.dimen end)
-    if self.pencil and self.pencil.refreshQuickTrigger then
+    if self.pencil and self.pencil.ensureQuickTriggerVisible then
         local p = self.pencil
-        UIManager:nextTick(function() p:refreshQuickTrigger() end)
+        UIManager:nextTick(function() p:ensureQuickTriggerVisible() end)
+        UIManager:scheduleIn(0.12, function() p:ensureQuickTriggerVisible() end)
     end
 end
 

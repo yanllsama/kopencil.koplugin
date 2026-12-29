@@ -839,9 +839,10 @@ captureRollingAnchor = function(ui, stroke, prev_stroke)
     local is_big_enclosure = (bw >= 44 and bh >= 24 and diag > 0 and chord <= diag * 0.40 and path_len >= diag * 2.1)
 
     -- 0. Rigid multi-stroke handwriting cohesion (works BOTH in margins AND when writing over book text!):
-    -- Keeps consecutive handwritten letters/dots together as ONE intact group so font-size changes
-    -- NEVER scatter letters across different lines. Still never hijacks highlighters, underlines, or word circles!
-    if not is_highlighter and not (is_open_line and is_flat_horizontal) and not is_big_enclosure
+    -- Keeps consecutive handwritten letters/dots/arrows together as ONE intact group so font-size changes
+    -- NEVER scatter letters across different lines. Still never hijacks highlighters, underlines on text,
+    -- or word circles!
+    if not is_highlighter and not is_big_enclosure
             and prev_stroke and prev_stroke.anchor and prev_stroke.page == stroke.page then
         local pa = prev_stroke.anchor
         local dt = abs((stroke.datetime or 0) - (prev_stroke.datetime or 0))
@@ -849,12 +850,21 @@ captureRollingAnchor = function(ui, stroke, prev_stroke)
                 and pa.xp0 and pa.xp1 and dt <= 3 then
             local pbbox = computeBbox(prev_stroke.points)
             local near_limit = Screen and Screen.scaleBySize and Screen:scaleBySize(72) or 72
-            if pbbox and distBboxToBbox(bbox, pbbox) <= near_limit then
+            local horizontal_on_text = false
+            if is_open_line and is_flat_horizontal then
+                local direct_s = queryWordAt(doc, p_start.x, p_start.y, 10)
+                local direct_c = queryWordAt(doc, cx, cy, 14)
+                local direct_e = queryWordAt(doc, p_end.x, p_end.y, 10)
+                horizontal_on_text = (direct_s ~= nil) or (direct_c ~= nil) or (direct_e ~= nil)
+            end
+            if pbbox and not horizontal_on_text and distBboxToBbox(bbox, pbbox) <= near_limit then
                 local pbox = getBoxForXPointers(doc, pa.xp0, pa.xp1, pa.seg)
                 if pbox then
                     -- Share the EXACT same rigid group origin & `below` as `prev_stroke` so
-                    -- multi-letter handwritten words NEVER scatter when book text reflows!
+                    -- multi-letter handwritten words & attached arrows NEVER scatter when book text reflows!
                     local margin = pa.margin
+                    local grp_x0 = min(pa.group_origin_x or pa.orig_bbox_x0 or pbbox.x0, bbox.x0)
+                    local grp_x1 = max(pa.group_origin_x1 or pa.orig_bbox_x1 or pbbox.x1, bbox.x1)
                     return {
                         v = 5,
                         kind = margin and "margin" or "word",
@@ -869,10 +879,10 @@ captureRollingAnchor = function(ui, stroke, prev_stroke)
                         orig_cy = pbox.y + pbox.h * 0.5,
                         orig_w = pbox.w,
                         orig_h = pbox.h,
-                        orig_bbox_x0 = pa.group_origin_x or pa.orig_bbox_x0 or bbox.x0,
-                        orig_bbox_x1 = pa.group_origin_x1 or pa.orig_bbox_x1 or bbox.x1,
-                        group_origin_x = pa.group_origin_x or pa.orig_bbox_x0 or bbox.x0,
-                        group_origin_x1 = pa.group_origin_x1 or pa.orig_bbox_x1 or bbox.x1,
+                        orig_bbox_x0 = grp_x0,
+                        orig_bbox_x1 = grp_x1,
+                        group_origin_x = grp_x0,
+                        group_origin_x1 = grp_x1,
                         below = pa.below,
                         margin = margin,
                         margin_dist = pa.margin_dist,
@@ -1355,8 +1365,18 @@ local function buildWrappedEnclosureResult(stroke, a, page, multi_boxes, scale, 
     for _, nb in ipairs(multi_boxes) do
         if nb.w > 2 and nb.h > 2 then valid[#valid + 1] = nb end
     end
+    if #valid == 0 then return nil end
+    -- Drop punctuation-sized outer fragments (e.g. a lone trailing comma at line end)
+    -- so they do not render as a stray tick in the margin.
+    local min_piece = max(8, valid[1].h * 0.30)
+    while #valid > 1 and valid[1].w < min_piece do
+        table.remove(valid, 1)
+    end
+    while #valid > 1 and valid[#valid].w < min_piece do
+        valid[#valid] = nil
+    end
     local n = #valid
-    if n == 0 then return nil end
+    local screen_w = Screen:getWidth()
     local segs = {}
     local steps = 20
     local half_steps = 10
@@ -1373,8 +1393,8 @@ local function buildWrappedEnclosureResult(stroke, a, page, multi_boxes, scale, 
         local y1 = max(y0 + 8, eff_y1 - 1)
         local cy = (y0 + y1) * 0.5
         local ry = (y1 - y0) * 0.5
-        local x0 = nb.x - pad_x
-        local x1 = nb.x + nb.w + pad_x
+        local x0 = max(2, nb.x - pad_x)
+        local x1 = min(screen_w - 2, nb.x + nb.w + pad_x)
         local open_l = (i > 1) or (starts_here == false)
         local open_r = (i < n) or (ends_here == false)
         if not open_l and not open_r then
@@ -1594,7 +1614,7 @@ local function resolveStrokeImpl(ui, stroke, page, view_key, layout_key, skip_pa
     -- CASE 1: Dual-anchor horizontal span (underline / strikethrough / highlighter)
     if a.kind == "span" and a.end_xp0 and a.end_xp1 then
         local end_box, end_boxes = getBoxForXPointers(doc, a.end_xp0, a.end_xp1, a.end_seg)
-        -- If EITHER start word or end word hyphenated/split across 2 lines (e.g. "şive-" / "siydi"),
+        -- If EITHER start word or end word hyphenated/split across 2 lines (e.g. "syl-" / "lable"),
         -- NEVER treat as single-line — route to wrapped multi-line builder so the 2nd line piece is included!
         local word_split = (cur_boxes and #cur_boxes > 1) or (end_boxes and #end_boxes > 1)
         local same_line = (not word_split) and end_box
@@ -1676,7 +1696,7 @@ local function resolveStrokeImpl(ui, stroke, page, view_key, layout_key, skip_pa
     -- CASE 1B: Multi-word enclosure (`word_span`: circle/box wrapping 2+ words on the same line)
     if a.kind == "word_span" and a.end_xp0 and a.end_xp1 then
         local end_box, end_boxes = getBoxForXPointers(doc, a.end_xp0, a.end_xp1, a.end_seg)
-        -- CRITICAL: If start OR end word hyphenates across 2 lines (e.g. "şive-" / "siydi,"),
+        -- CRITICAL: If start OR end word hyphenates across 2 lines (e.g. "syl-" / "lable"),
         -- treat as multi-line so BOTH line pieces get cleanly enclosed!
         local word_split = (cur_boxes and #cur_boxes > 1) or (end_boxes and #end_boxes > 1)
         local same_line = (not word_split) and end_box
@@ -1944,7 +1964,7 @@ function ReflowAnchor.resolveStroke(ui, stroke, page, view_key, layout_key, skip
 end
 
 -- ============================================================================
--- v2.87 Final line-harmonizing pass ("son rötuş")
+-- v2.87 Final line-harmonizing pass (final polish)
 -- After every stroke on the page is resolved, underlines / highlighters of the SAME tool
 -- and colour that now sit on the SAME visual line are:
 --   1. snapped to ONE common height (0px step between pieces), and
@@ -1954,6 +1974,7 @@ end
 -- Idempotent: running it again on cached results changes nothing.
 -- ============================================================================
 local function bridgeAllowed(sa, sb)
+    if (sa and sa._erased_split) or (sb and sb._erased_split) then return false, false end
     local a, b = sa and sa.anchor, sb and sb.anchor
     if not (a and b) then return false, false end
     local oh = max(1, min(a.orig_h or 20, b.orig_h or 20))
